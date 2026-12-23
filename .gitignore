@@ -1,0 +1,10 @@
+docs/*
+.superpowers/
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/binaries/qpdf-*
+src-tauri/binaries/*.dll
+src-tauri/binaries/*.dylib
+coverage/
+.DS_Store
