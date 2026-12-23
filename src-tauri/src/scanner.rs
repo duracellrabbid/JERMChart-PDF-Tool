@@ -25,6 +25,21 @@ fn is_pdf_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn canonical_clean(path: &Path) -> PathBuf {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = canonical.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    canonical
+}
+
 pub fn collect_pdf_paths(inputs: &[String]) -> ScanPathsResult {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut pdf_paths: Vec<PathBuf> = Vec::new();
@@ -37,7 +52,7 @@ pub fn collect_pdf_paths(inputs: &[String]) -> ScanPathsResult {
         }
         if path.is_file() {
             if is_pdf_file(&path) {
-                let canonical = path.canonicalize().unwrap_or(path);
+                let canonical = canonical_clean(&path);
                 if seen.insert(canonical.clone()) {
                     pdf_paths.push(canonical);
                 }
@@ -56,7 +71,7 @@ pub fn collect_pdf_paths(inputs: &[String]) -> ScanPathsResult {
                 }
                 let p = entry.path();
                 if is_pdf_file(p) {
-                    let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                    let canonical = canonical_clean(p);
                     if seen.insert(canonical.clone()) {
                         pdf_paths.push(canonical);
                     }

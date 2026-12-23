@@ -125,6 +125,19 @@ pub async fn inspect_pdf(qpdf_bin: &Path, path: &Path) -> PdfInspection {
                     error_message: None,
                     error_details: None,
                 }
+            } else if out.stdout.contains("Incorrect password supplied")
+                || (out.code == 2 && out.stderr.to_ascii_lowercase().contains("invalid password"))
+            {
+                PdfInspection {
+                    path: path_str,
+                    file_name,
+                    parent_dir,
+                    file_size_bytes,
+                    status: PdfStatus::PasswordRequired,
+                    encryption_summary: extract_encryption_summary(&out.stdout),
+                    error_message: None,
+                    error_details: None,
+                }
             } else if out.code == 0 || out.code == 3 {
                 PdfInspection {
                     path: path_str,
@@ -133,17 +146,6 @@ pub async fn inspect_pdf(qpdf_bin: &Path, path: &Path) -> PdfInspection {
                     file_size_bytes,
                     status: PdfStatus::Restricted,
                     encryption_summary: extract_encryption_summary(&out.stdout),
-                    error_message: None,
-                    error_details: None,
-                }
-            } else if out.code == 2 && out.stderr.to_ascii_lowercase().contains("invalid password") {
-                PdfInspection {
-                    path: path_str,
-                    file_name,
-                    parent_dir,
-                    file_size_bytes,
-                    status: PdfStatus::PasswordRequired,
-                    encryption_summary: None,
                     error_message: None,
                     error_details: None,
                 }
@@ -343,9 +345,10 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        // User-password RC4-128 legacy
+        // User-password RC4-128 legacy (qpdf 11+ requires --allow-weak-crypto to emit RC4)
         let status = Command::new(qpdf)
             .args([
+                "--allow-weak-crypto",
                 "--encrypt", "legacy99", "owner99", "128", "--use-aes=n", "--",
                 plain.to_str().unwrap(),
                 user_rc4.to_str().unwrap(),

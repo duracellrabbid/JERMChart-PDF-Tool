@@ -6,11 +6,15 @@ const QPDF_VERSION = "11.10.1";
 const binDir = path.resolve("src-tauri/binaries");
 fs.mkdirSync(binDir, { recursive: true });
 
-const triple = execSync("rustc -vV", { encoding: "utf8" })
-  .split(/\r?\n/)
-  .find((l) => l.startsWith("host:"))
-  ?.replace("host:", "")
-  .trim();
+const targetArgIdx = process.argv.indexOf("--target");
+const triple =
+  (targetArgIdx !== -1 && process.argv[targetArgIdx + 1]) ||
+  process.env.CARGO_BUILD_TARGET ||
+  execSync("rustc -vV", { encoding: "utf8" })
+    .split(/\r?\n/)
+    .find((l) => l.startsWith("host:"))
+    ?.replace("host:", "")
+    .trim();
 
 if (!triple) {
   console.error("Unable to detect Rust host target triple via `rustc -vV`.");
