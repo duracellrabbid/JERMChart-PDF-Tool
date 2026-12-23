@@ -37,10 +37,8 @@ if (isWin) {
   }
   const buf = Buffer.from(await res.arrayBuffer());
   fs.writeFileSync(tmpZip, buf);
-  execSync(
-    `powershell -NoProfile -Command "Expand-Archive -Force '${tmpZip}' '${tmpExtract}'"`,
-    { stdio: "inherit" },
-  );
+  fs.mkdirSync(tmpExtract, { recursive: true });
+  execSync(`tar -xf "${tmpZip}" -C "${tmpExtract}"`, { stdio: "inherit" });
   const qpdfBinDir = path.join(tmpExtract, `qpdf-${QPDF_VERSION}-mingw64`, "bin");
   fs.copyFileSync(path.join(qpdfBinDir, "qpdf.exe"), destExe);
   for (const file of fs.readdirSync(qpdfBinDir)) {
