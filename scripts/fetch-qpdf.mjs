@@ -30,7 +30,13 @@ if (isWin) {
   const tmpZip = path.join(binDir, "qpdf-tmp.zip");
   const tmpExtract = path.join(binDir, "qpdf-tmp");
   console.log(`Downloading ${zipUrl}...`);
-  execSync(`curl -fsSL -o "${tmpZip}" "${zipUrl}"`, { stdio: "inherit" });
+  const res = await fetch(zipUrl);
+  if (!res.ok) {
+    console.error(`Download failed: ${res.status} ${res.statusText}`);
+    process.exit(1);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  fs.writeFileSync(tmpZip, buf);
   execSync(
     `powershell -NoProfile -Command "Expand-Archive -Force '${tmpZip}' '${tmpExtract}'"`,
     { stdio: "inherit" },
