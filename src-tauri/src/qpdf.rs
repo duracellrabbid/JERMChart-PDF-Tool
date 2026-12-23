@@ -59,7 +59,8 @@ async fn run_qpdf(qpdf_bin: &Path, args: &[&str], stdin_password: &str) -> Resul
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(windows)]
     {
