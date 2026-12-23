@@ -1,5 +1,6 @@
 pub mod models;
 pub mod output;
+pub mod qpdf;
 pub mod scanner;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
