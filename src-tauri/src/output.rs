@@ -1,10 +1,52 @@
 use crate::models::{OutputMode, UnlockErrorKind, UnlockResult};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
+static RESERVED_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn reserved_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    RESERVED_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[derive(Debug)]
+pub struct ReservedOutputPath {
+    path: PathBuf,
+}
+
+impl ReservedOutputPath {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Deref for ReservedOutputPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for ReservedOutputPath {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ReservedOutputPath {
+    fn drop(&mut self) {
+        let mut reserved = reserved_paths()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reserved.remove(&self.path);
+    }
+}
 
 fn source_stem(source: &Path) -> io::Result<&str> {
     source
@@ -13,16 +55,21 @@ fn source_stem(source: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid source filename"))
 }
 
-fn unique_pdf_path(dir: &Path, base_stem: &str) -> PathBuf {
+fn unique_pdf_path(dir: &Path, base_stem: &str) -> ReservedOutputPath {
+    let mut reserved = reserved_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let first = dir.join(format!("{base_stem}.pdf"));
-    if !first.exists() {
-        return first;
+    if !first.exists() && !reserved.contains(&first) {
+        reserved.insert(first.clone());
+        return ReservedOutputPath { path: first };
     }
     let mut counter = 2u32;
     loop {
         let candidate = dir.join(format!("{base_stem} ({counter}).pdf"));
-        if !candidate.exists() {
-            return candidate;
+        if !candidate.exists() && !reserved.contains(&candidate) {
+            reserved.insert(candidate.clone());
+            return ReservedOutputPath { path: candidate };
         }
         counter += 1;
     }
@@ -44,7 +91,7 @@ fn io_error_result(source_path: String, prefix: &str, err: io::Error) -> UnlockR
     }
 }
 
-pub fn resolve_unlocked_path(source: &Path, mode: &OutputMode) -> io::Result<PathBuf> {
+pub fn resolve_unlocked_path(source: &Path, mode: &OutputMode) -> io::Result<ReservedOutputPath> {
     let stem = source_stem(source)?;
 
     let target_dir: PathBuf = match mode {
@@ -62,7 +109,7 @@ pub fn resolve_unlocked_path(source: &Path, mode: &OutputMode) -> io::Result<Pat
     Ok(unique_pdf_path(&target_dir, &format!("{stem}_unlocked")))
 }
 
-pub fn resolve_copy_path(source: &Path, target_folder: &Path) -> io::Result<PathBuf> {
+pub fn resolve_copy_path(source: &Path, target_folder: &Path) -> io::Result<ReservedOutputPath> {
     let stem = source_stem(source)?;
     fs::create_dir_all(target_folder)?;
     Ok(unique_pdf_path(target_folder, stem))
@@ -88,12 +135,12 @@ pub fn copy_pdf_file(source: &Path, target_folder: &Path) -> UnlockResult {
         }
     };
 
-    let temp = make_temp_path(&dest);
-    match fs::copy(source, &temp).and_then(|_| fs::rename(&temp, &dest)) {
+    let temp = make_temp_path(dest.path());
+    match fs::copy(source, &temp).and_then(|_| fs::rename(&temp, dest.path())) {
         Ok(_) => UnlockResult {
             source_path: source_str,
             ok: true,
-            output_path: Some(dest.to_string_lossy().into_owned()),
+            output_path: Some(dest.path().to_string_lossy().into_owned()),
             error_kind: None,
             error_message: None,
             error_details: None,
@@ -118,15 +165,31 @@ mod tests {
         fs::write(&src, b"orig").unwrap();
 
         let first = resolve_unlocked_path(&src, &OutputMode::BesideOriginal).unwrap();
-        assert_eq!(first, dir.path().join("deed_unlocked.pdf"));
+        assert_eq!(first.path(), dir.path().join("deed_unlocked.pdf"));
 
-        fs::write(&first, b"v1").unwrap();
+        fs::write(first.path(), b"v1").unwrap();
         let second = resolve_unlocked_path(&src, &OutputMode::BesideOriginal).unwrap();
-        assert_eq!(second, dir.path().join("deed_unlocked (2).pdf"));
+        assert_eq!(second.path(), dir.path().join("deed_unlocked (2).pdf"));
 
-        fs::write(&second, b"v2").unwrap();
+        fs::write(second.path(), b"v2").unwrap();
         let third = resolve_unlocked_path(&src, &OutputMode::BesideOriginal).unwrap();
-        assert_eq!(third, dir.path().join("deed_unlocked (3).pdf"));
+        assert_eq!(third.path(), dir.path().join("deed_unlocked (3).pdf"));
+    }
+
+    #[test]
+    fn concurrent_reservations_for_same_stem_return_distinct_paths_until_dropped() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("deed.pdf");
+        fs::write(&src, b"orig").unwrap();
+
+        let first = resolve_unlocked_path(&src, &OutputMode::BesideOriginal).unwrap();
+        let second = resolve_unlocked_path(&src, &OutputMode::BesideOriginal).unwrap();
+        assert_eq!(first.path(), dir.path().join("deed_unlocked.pdf"));
+        assert_eq!(second.path(), dir.path().join("deed_unlocked (2).pdf"));
+
+        drop(first);
+        let third = resolve_unlocked_path(&src, &OutputMode::BesideOriginal).unwrap();
+        assert_eq!(third.path(), dir.path().join("deed_unlocked.pdf"));
     }
 
     #[test]
@@ -143,7 +206,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(unlocked, out_dir.path().join("minutes_unlocked.pdf"));
+        assert_eq!(unlocked.path(), out_dir.path().join("minutes_unlocked.pdf"));
 
         let res1 = copy_pdf_file(&src, out_dir.path());
         assert!(res1.ok);

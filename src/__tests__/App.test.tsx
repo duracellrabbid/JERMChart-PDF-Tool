@@ -92,4 +92,86 @@ describe("App end-to-end queue flows", () => {
       expect(screen.getByText(/didn't match shared password/i)).toBeInTheDocument();
     });
   });
+
+  it("clears isProcessing and displays an inline error when unlockPdf rejects", async () => {
+    const user = userEvent.setup();
+
+    vi.mocked(tauriApi.pickPdfFiles).mockResolvedValue(["C:\\locked.pdf"]);
+    vi.mocked(tauriApi.inspectPaths).mockResolvedValue({
+      skippedNonPdfCount: 0,
+      files: [
+        {
+          path: "C:\\locked.pdf",
+          fileName: "locked.pdf",
+          parentDir: "C:\\",
+          fileSizeBytes: 12345,
+          status: "restricted",
+        },
+      ],
+    });
+    vi.mocked(tauriApi.unlockPdf).mockRejectedValueOnce(new Error("IPC channel closed"));
+
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: /choose pdfs/i }));
+    await waitFor(() => {
+      expect(screen.getByText("locked.pdf")).toBeInTheDocument();
+    });
+
+    const unlockButton = screen.getByRole("button", { name: /^unlock$/i });
+    await user.click(unlockButton);
+
+    await waitFor(() => {
+      expect(screen.getByText(/failed to unlock pdf: ipc channel closed/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^unlock$/i })).toBeEnabled();
+    });
+  });
+
+  it("clears copiedPath when switching to a different custom output folder", async () => {
+    const user = userEvent.setup();
+
+    vi.mocked(tauriApi.pickPdfFiles).mockResolvedValue(["C:\\plain.pdf"]);
+    vi.mocked(tauriApi.inspectPaths).mockResolvedValue({
+      skippedNonPdfCount: 0,
+      files: [
+        {
+          path: "C:\\plain.pdf",
+          fileName: "plain.pdf",
+          parentDir: "C:\\",
+          fileSizeBytes: 1024,
+          status: "ready",
+        },
+      ],
+    });
+    vi.mocked(tauriApi.pickOutputFolder)
+      .mockResolvedValueOnce("C:\\Out1")
+      .mockResolvedValueOnce("C:\\Out2");
+    vi.mocked(tauriApi.copyReadyPdfs).mockResolvedValueOnce([
+      { sourcePath: "C:\\plain.pdf", ok: true, outputPath: "C:\\Out1\\plain.pdf" },
+    ]);
+
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: /choose pdfs/i }));
+    await waitFor(() => {
+      expect(screen.getByText("plain.pdf")).toBeInTheDocument();
+    });
+
+    // Pick first custom output folder and copy the ready PDF
+    await user.click(screen.getByRole("radio", { name: /custom folder/i }));
+    const copyButton = await screen.findByRole("button", { name: /copy ready \(1\)/i });
+    await user.click(copyButton);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /show copied/i })).toBeInTheDocument();
+    });
+
+    // Switch to a different custom output folder -> copiedPath must clear
+    await user.click(screen.getByRole("button", { name: /c:\\out1/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /show copied/i })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /copy ready \(1\)/i })).toBeInTheDocument();
+    });
+  });
 });

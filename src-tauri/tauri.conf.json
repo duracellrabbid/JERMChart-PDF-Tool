@@ -28,6 +28,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": ["binaries/qpdf"]
+    "externalBin": ["binaries/qpdf"],
+    "resources": {
+      "binaries/*.dll": "./"
+    }
   }
 }

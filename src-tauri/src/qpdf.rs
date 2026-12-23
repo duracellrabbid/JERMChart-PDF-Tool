@@ -214,7 +214,7 @@ pub async fn decrypt_pdf(
         }
     };
 
-    let temp_path = make_temp_path(&final_path);
+    let temp_path = make_temp_path(final_path.path());
     let temp_str = temp_path.to_string_lossy().into_owned();
     let args = [
         "--decrypt",
@@ -225,11 +225,11 @@ pub async fn decrypt_pdf(
     ];
 
     match run_qpdf(qpdf_bin, &args, password).await {
-        Ok(out) if out.code == 0 || out.code == 3 => match fs::rename(&temp_path, &final_path) {
+        Ok(out) if out.code == 0 || out.code == 3 => match fs::rename(&temp_path, final_path.path()) {
             Ok(_) => UnlockResult {
                 source_path: source_str,
                 ok: true,
-                output_path: Some(final_path.to_string_lossy().into_owned()),
+                output_path: Some(final_path.path().to_string_lossy().into_owned()),
                 error_kind: None,
                 error_message: None,
                 error_details: None,

@@ -33,21 +33,27 @@ export function App() {
   const ingestPaths = useCallback(async (paths: string[]) => {
     if (paths.length === 0) return;
     setNotice(null);
-    const result = await inspectPaths(paths);
-    if (result.skippedNonPdfCount > 0) {
-      const n = result.skippedNonPdfCount;
-      setNotice(`Skipped ${n} non-PDF file${n === 1 ? "" : "s"}.`);
+    try {
+      const result = await inspectPaths(paths);
+      if (result.skippedNonPdfCount > 0) {
+        const n = result.skippedNonPdfCount;
+        setNotice(`Skipped ${n} non-PDF file${n === 1 ? "" : "s"}.`);
+      }
+      setItems((prev) => {
+        const existing = new Set(prev.map((i) => i.path));
+        const added: PdfQueueItem[] = result.files
+          .filter((f) => !existing.has(f.path))
+          .map((f) => ({ ...f }));
+        return [...prev, ...added];
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setNotice(`Could not inspect selected files: ${msg}`);
     }
-    setItems((prev) => {
-      const existing = new Set(prev.map((i) => i.path));
-      const added: PdfQueueItem[] = result.files
-        .filter((f) => !existing.has(f.path))
-        .map((f) => ({ ...f }));
-      return [...prev, ...added];
-    });
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     listenToFileDrop({
       onEnter: () => setIsDragging(true),
@@ -55,12 +61,17 @@ export function App() {
       onDrop: (paths) => void ingestPaths(paths),
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       })
       .catch(() => {
         // Running outside Tauri webview (e.g., browser dev/test)
       });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [ingestPaths]);
@@ -111,16 +122,33 @@ export function App() {
           : i,
       ),
     );
-    const res = await unlockPdf(path, password, outputMode);
-    applyUnlockResults([res], false);
+    try {
+      const res = await unlockPdf(path, password, outputMode);
+      applyUnlockResults([res], false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setItems((prev) =>
+        prev.map((i) =>
+          i.path === path
+            ? {
+                ...i,
+                isProcessing: false,
+                inlineError: `Failed to unlock PDF: ${msg}`,
+                inlineErrorKind: "io_error",
+              }
+            : i,
+        ),
+      );
+    }
   };
 
   const handleUnlockAllRestricted = async () => {
     const targets = items.filter((i) => i.status === "restricted");
     if (targets.length === 0) return;
+    const targetPaths = new Set(targets.map((t) => t.path));
     setIsBatchRunning(true);
     setItems((prev) =>
-      prev.map((i) => (i.status === "restricted" ? { ...i, isProcessing: true } : i)),
+      prev.map((i) => (targetPaths.has(i.path) ? { ...i, isProcessing: true } : i)),
     );
     try {
       const results = await unlockBatch(
@@ -128,6 +156,20 @@ export function App() {
         outputMode,
       );
       applyUnlockResults(results, false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setItems((prev) =>
+        prev.map((i) =>
+          targetPaths.has(i.path)
+            ? {
+                ...i,
+                isProcessing: false,
+                inlineError: `Failed to unlock PDF: ${msg}`,
+                inlineErrorKind: "io_error",
+              }
+            : i,
+        ),
+      );
     } finally {
       setIsBatchRunning(false);
     }
@@ -136,9 +178,10 @@ export function App() {
   const handleTrySharedPassword = async (password: string) => {
     const targets = items.filter((i) => i.status === "password_required");
     if (targets.length === 0) return;
+    const targetPaths = new Set(targets.map((t) => t.path));
     setIsBatchRunning(true);
     setItems((prev) =>
-      prev.map((i) => (i.status === "password_required" ? { ...i, isProcessing: true } : i)),
+      prev.map((i) => (targetPaths.has(i.path) ? { ...i, isProcessing: true } : i)),
     );
     try {
       const results = await unlockBatch(
@@ -146,6 +189,20 @@ export function App() {
         outputMode,
       );
       applyUnlockResults(results, true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setItems((prev) =>
+        prev.map((i) =>
+          targetPaths.has(i.path)
+            ? {
+                ...i,
+                isProcessing: false,
+                inlineError: `Failed to unlock PDF: ${msg}`,
+                inlineErrorKind: "io_error",
+              }
+            : i,
+        ),
+      );
     } finally {
       setIsBatchRunning(false);
     }
@@ -155,6 +212,7 @@ export function App() {
     if (outputMode.kind !== "custom_folder") return;
     const targets = items.filter((i) => i.status === "ready" && !i.copiedPath);
     if (targets.length === 0) return;
+    const targetPaths = new Set(targets.map((t) => t.path));
     setIsCopyingReady(true);
     try {
       const results = await copyReadyPdfs(
@@ -171,6 +229,15 @@ export function App() {
             ? { ...item, copiedPath: res.outputPath, inlineError: undefined }
             : { ...item, inlineError: res.errorMessage };
         }),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setItems((prev) =>
+        prev.map((item) =>
+          targetPaths.has(item.path)
+            ? { ...item, isProcessing: false, inlineError: `Failed to copy PDF: ${msg}` }
+            : item,
+        ),
       );
     } finally {
       setIsCopyingReady(false);
@@ -189,9 +256,12 @@ export function App() {
 
   const handlePickOutputFolder = async () => {
     const folder = await pickOutputFolder();
-    if (folder) {
-      setOutputMode({ kind: "custom_folder", folder });
+    if (!folder) return;
+    const isDifferent = outputMode.kind !== "custom_folder" || outputMode.folder !== folder;
+    setOutputMode({ kind: "custom_folder", folder });
+    if (isDifferent) {
       setHasWrittenToCustomFolder(false);
+      setItems((prev) => prev.map((i) => (i.copiedPath ? { ...i, copiedPath: undefined } : i)));
     }
   };
 
