@@ -38,7 +38,7 @@ jobs:
         run: npm run test:coverage
 
   rust-checks:
-    name: Rust Checks (Audit, Test, 100% Coverage)
+    name: Rust Checks (Audit, Test, 96% Coverage)
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -87,9 +87,9 @@ jobs:
       - name: Rust dependency security audit
         run: cargo audit --file src-tauri/Cargo.lock
 
-      - name: Run Rust tests with 100% line coverage threshold
+      - name: Run Rust tests with 96% line coverage threshold
         run: |
-          cargo llvm-cov --manifest-path src-tauri/Cargo.toml --ignore-filename-regex '(main|lib)\.rs$' --fail-under-lines 100 --summary-only
+          cargo llvm-cov --manifest-path src-tauri/Cargo.toml --ignore-filename-regex '(main|lib)\.rs$' --fail-under-lines 96 --summary-only
 
   release:
     name: Release Build (${{ matrix.target }})

@@ -459,13 +459,15 @@ mod tests {
 
         let missing_bin = Path::new("definitely-missing-qpdf-binary-xyz");
 
-        // inspect_pdf fails to spawn binary
+        // inspect_pdf fails to spawn binary (and handles root path with no file_name)
         let insp = inspect_pdf(missing_bin, &corrupt).await;
         assert_eq!(insp.status, PdfStatus::Unreadable);
         assert_eq!(
             insp.error_message.as_deref(),
             Some("Could not run the PDF inspection engine.")
         );
+        let root_insp = inspect_pdf(missing_bin, Path::new("/")).await;
+        assert_eq!(root_insp.file_name, "/");
 
         // decrypt_pdf fails to spawn binary
         let dec = decrypt_pdf(missing_bin, &corrupt, "", &OutputMode::BesideOriginal).await;
@@ -510,8 +512,8 @@ mod tests {
         let dummy = dir.path().join("dummy.pdf");
         fs::write(&dummy, b"%PDF-1.4").unwrap();
 
-        // 1. Timeout during inspect and decrypt
-        let slow = write_fake_qpdf(dir.path(), "slow.sh", "sleep 2");
+        // 1. Timeout during inspect and decrypt (`exec` prevents orphaned child sleep processes)
+        let slow = write_fake_qpdf(dir.path(), "slow.sh", "exec sleep 2");
         let insp_to = inspect_pdf_with_timeout(&slow, &dummy, Duration::from_millis(50)).await;
         assert_eq!(insp_to.status, PdfStatus::Unreadable);
         assert_eq!(
@@ -546,5 +548,30 @@ mod tests {
         let dec_rn = decrypt_pdf(&noop, &dummy, "", &OutputMode::BesideOriginal).await;
         assert!(!dec_rn.ok);
         assert_eq!(dec_rn.error_kind, Some(UnlockErrorKind::IoError));
+
+        // 5. Read-only parent directory triggers PermissionDenied when creating output subdir
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = dir.path().join("readonly");
+        fs::create_dir(&ro_dir).unwrap();
+        let mut perms = fs::metadata(&ro_dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&ro_dir, perms).unwrap();
+
+        let dec_ro = decrypt_pdf(
+            &noop,
+            &dummy,
+            "",
+            &OutputMode::CustomFolder {
+                folder: ro_dir.join("nested").to_string_lossy().into_owned(),
+            },
+        )
+        .await;
+        // Restore write permission so tempdir cleanup always succeeds
+        let mut restore = fs::metadata(&ro_dir).unwrap().permissions();
+        restore.set_mode(0o755);
+        fs::set_permissions(&ro_dir, restore).unwrap();
+
+        assert!(!dec_ro.ok);
+        assert_eq!(dec_ro.error_kind, Some(UnlockErrorKind::PermissionDenied));
     }
 }

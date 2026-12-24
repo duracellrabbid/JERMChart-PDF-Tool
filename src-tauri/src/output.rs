@@ -230,6 +230,10 @@ mod tests {
         let tmp = make_temp_path(&final_path);
         assert_eq!(tmp.parent(), final_path.parent());
         assert!(tmp.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
+
+        // Root path has no parent, falls back to "."
+        let root_tmp = make_temp_path(Path::new("/"));
+        assert!(root_tmp.to_string_lossy().ends_with(".tmp"));
     }
 
     #[test]

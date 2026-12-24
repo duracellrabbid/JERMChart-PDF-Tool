@@ -159,5 +159,9 @@ mod tests {
         let res = collect_pdf_paths(&inputs);
         assert_eq!(res.pdf_paths.len(), 1);
         assert_eq!(res.skipped_non_pdf_count, 2);
+
+        // Fallback when canonicalize fails on a missing path
+        let missing_clean = canonical_clean(&missing);
+        assert_eq!(missing_clean, missing);
     }
 }
