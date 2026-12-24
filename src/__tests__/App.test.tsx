@@ -413,4 +413,75 @@ describe("App end-to-end queue flows", () => {
     await user.click(await screen.findByRole("button", { name: /copy ready \(1\)/i }));
     await waitFor(() => expect(screen.getByText(/raw-copy-err/i)).toBeInTheDocument());
   });
+
+  it("surfaces revealInFolder errors from FileRow and OutputFooter in the notice banner", async () => {
+    const user = userEvent.setup();
+    vi.mocked(tauriApi.pickPdfFiles).mockResolvedValueOnce(["C:\\r1.pdf"]);
+    vi.mocked(tauriApi.inspectPaths).mockResolvedValueOnce({
+      skippedNonPdfCount: 0,
+      files: [
+        { path: "C:\\r1.pdf", fileName: "r1.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "restricted" },
+      ],
+    });
+    vi.mocked(tauriApi.pickOutputFolder).mockResolvedValueOnce("C:\\OutDir");
+    vi.mocked(tauriApi.unlockBatch).mockResolvedValueOnce([
+      { sourcePath: "C:\\r1.pdf", ok: true, outputPath: "C:\\OutDir\\r1_unlocked.pdf" },
+    ]);
+    vi.mocked(tauriApi.revealInFolder)
+      .mockRejectedValueOnce(new Error("explorer crashed"))
+      .mockRejectedValueOnce("raw-reveal-err");
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /choose pdfs/i }));
+    await waitFor(() => expect(screen.getByText("r1.pdf")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("radio", { name: /custom folder/i }));
+    await user.click(screen.getByRole("button", { name: /unlock all restricted/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /show in folder/i })).toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /show in folder/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/could not open location: explorer crashed/i)).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByRole("button", { name: /open folder/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/could not open location: raw-reveal-err/i)).toBeInTheDocument(),
+    );
+  });
+
+  it("surfaces pickPdfFiles, pickFolder, and pickOutputFolder errors in the notice banner", async () => {
+    const user = userEvent.setup();
+    vi.mocked(tauriApi.pickPdfFiles)
+      .mockRejectedValueOnce(new Error("file dialog failed"))
+      .mockResolvedValueOnce(["C:\\doc.pdf"]);
+    vi.mocked(tauriApi.pickFolder).mockRejectedValueOnce("raw-folder-err");
+    vi.mocked(tauriApi.inspectPaths).mockResolvedValueOnce({
+      skippedNonPdfCount: 0,
+      files: [
+        { path: "C:\\doc.pdf", fileName: "doc.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "ready" },
+      ],
+    });
+    vi.mocked(tauriApi.pickOutputFolder).mockRejectedValueOnce(new Error("output dialog failed"));
+
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: /choose pdfs/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/could not open file picker: file dialog failed/i)).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByRole("button", { name: /choose folder/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/could not open folder picker: raw-folder-err/i)).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByRole("button", { name: /choose pdfs/i }));
+    await waitFor(() => expect(screen.getByText("doc.pdf")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("radio", { name: /custom folder/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/could not open folder picker: output dialog failed/i)).toBeInTheDocument(),
+    );
+  });
 });

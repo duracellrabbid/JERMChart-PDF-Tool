@@ -19,6 +19,10 @@ import { SummaryBar } from "./components/SummaryBar";
 import { useTheme } from "./hooks/useTheme";
 import type { FilterTab, OutputMode, PdfQueueItem, UnlockResult } from "./types/pdf";
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export function App() {
   const { theme, toggleTheme } = useTheme();
   const [items, setItems] = useState<PdfQueueItem[]>([]);
@@ -47,8 +51,7 @@ export function App() {
         return [...prev, ...added];
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setNotice(`Could not inspect selected files: ${msg}`);
+      setNotice(`Could not inspect selected files: ${errorMessage(err)}`);
     }
   }, []);
 
@@ -114,6 +117,22 @@ export function App() {
     [outputMode.kind],
   );
 
+  const markUnlockError = (targetPaths: Set<string>, err: unknown) => {
+    const msg = errorMessage(err);
+    setItems((prev) =>
+      prev.map((i) =>
+        targetPaths.has(i.path)
+          ? {
+              ...i,
+              isProcessing: false,
+              inlineError: `Failed to unlock PDF: ${msg}`,
+              inlineErrorKind: "io_error",
+            }
+          : i,
+      ),
+    );
+  };
+
   const handleUnlockSingle = async (path: string, password?: string) => {
     setItems((prev) =>
       prev.map((i) =>
@@ -126,19 +145,7 @@ export function App() {
       const res = await unlockPdf(path, password, outputMode);
       applyUnlockResults([res], false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setItems((prev) =>
-        prev.map((i) =>
-          i.path === path
-            ? {
-                ...i,
-                isProcessing: false,
-                inlineError: `Failed to unlock PDF: ${msg}`,
-                inlineErrorKind: "io_error",
-              }
-            : i,
-        ),
-      );
+      markUnlockError(new Set([path]), err);
     }
   };
 
@@ -159,19 +166,7 @@ export function App() {
       );
       applyUnlockResults(results, false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setItems((prev) =>
-        prev.map((i) =>
-          targetPaths.has(i.path)
-            ? {
-                ...i,
-                isProcessing: false,
-                inlineError: `Failed to unlock PDF: ${msg}`,
-                inlineErrorKind: "io_error",
-              }
-            : i,
-        ),
-      );
+      markUnlockError(targetPaths, err);
     } finally {
       setIsBatchRunning(false);
     }
@@ -194,19 +189,7 @@ export function App() {
       );
       applyUnlockResults(results, true);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setItems((prev) =>
-        prev.map((i) =>
-          targetPaths.has(i.path)
-            ? {
-                ...i,
-                isProcessing: false,
-                inlineError: `Failed to unlock PDF: ${msg}`,
-                inlineErrorKind: "io_error",
-              }
-            : i,
-        ),
-      );
+      markUnlockError(targetPaths, err);
     } finally {
       setIsBatchRunning(false);
     }
@@ -237,7 +220,7 @@ export function App() {
         }),
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorMessage(err);
       setItems((prev) =>
         prev.map((item) =>
           targetPaths.has(item.path)
@@ -250,24 +233,44 @@ export function App() {
     }
   };
 
+  const handleReveal = async (path: string) => {
+    try {
+      await revealInFolder(path);
+    } catch (err) {
+      setNotice(`Could not open location: ${errorMessage(err)}`);
+    }
+  };
+
   const handlePickFiles = async () => {
-    const paths = await pickPdfFiles();
-    await ingestPaths(paths);
+    try {
+      const paths = await pickPdfFiles();
+      await ingestPaths(paths);
+    } catch (err) {
+      setNotice(`Could not open file picker: ${errorMessage(err)}`);
+    }
   };
 
   const handlePickFolder = async () => {
-    const folder = await pickFolder();
-    if (folder) await ingestPaths([folder]);
+    try {
+      const folder = await pickFolder();
+      if (folder) await ingestPaths([folder]);
+    } catch (err) {
+      setNotice(`Could not open folder picker: ${errorMessage(err)}`);
+    }
   };
 
   const handlePickOutputFolder = async () => {
-    const folder = await pickOutputFolder();
-    if (!folder) return;
-    const isDifferent = outputMode.kind !== "custom_folder" || outputMode.folder !== folder;
-    setOutputMode({ kind: "custom_folder", folder });
-    if (isDifferent) {
-      setHasWrittenToCustomFolder(false);
-      setItems((prev) => prev.map((i) => (i.copiedPath ? { ...i, copiedPath: undefined } : i)));
+    try {
+      const folder = await pickOutputFolder();
+      if (!folder) return;
+      const isDifferent = outputMode.kind !== "custom_folder" || outputMode.folder !== folder;
+      setOutputMode({ kind: "custom_folder", folder });
+      if (isDifferent) {
+        setHasWrittenToCustomFolder(false);
+        setItems((prev) => prev.map((i) => (i.copiedPath ? { ...i, copiedPath: undefined } : i)));
+      }
+    } catch (err) {
+      setNotice(`Could not open folder picker: ${errorMessage(err)}`);
     }
   };
 
@@ -304,6 +307,19 @@ export function App() {
         }}
       />
 
+      {notice && (
+        <div
+          className="border-b px-4 py-1.5 text-[11px]"
+          style={{
+            backgroundColor: "var(--surface-card)",
+            borderColor: "var(--border-subtle)",
+            color: "var(--text-muted)",
+          }}
+        >
+          {notice}
+        </div>
+      )}
+
       {items.length === 0 ? (
         <DropZone
           isDragging={isDragging}
@@ -324,25 +340,13 @@ export function App() {
             onTrySharedPassword={handleTrySharedPassword}
             isBatchRunning={isBatchRunning}
           />
-          {notice && (
-            <div
-              className="border-b px-4 py-1.5 text-[11px]"
-              style={{
-                backgroundColor: "var(--surface-card)",
-                borderColor: "var(--border-subtle)",
-                color: "var(--text-muted)",
-              }}
-            >
-              {notice}
-            </div>
-          )}
           <main className="flex-1 overflow-y-auto">
             {filteredItems.map((item) => (
               <FileRow
                 key={item.path}
                 item={item}
                 onUnlock={handleUnlockSingle}
-                onReveal={(p) => void revealInFolder(p)}
+                onReveal={(p) => void handleReveal(p)}
                 onRemove={(p) => setItems((prev) => prev.filter((i) => i.path !== p))}
               />
             ))}
@@ -357,7 +361,7 @@ export function App() {
             onOpenOutputFolder={() => {
               /* v8 ignore start -- Open Folder button only renders in custom_folder mode */
               if (outputMode.kind === "custom_folder") {
-                void revealInFolder(outputMode.folder);
+                void handleReveal(outputMode.folder);
               }
               /* v8 ignore stop */
             }}
