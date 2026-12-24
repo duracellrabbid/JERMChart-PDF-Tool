@@ -4,6 +4,8 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 const QPDF_TIMEOUT: Duration = Duration::from_secs(60);
@@ -63,7 +65,11 @@ impl Drop for QPdfHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: `self.0` came from `qpdf_init` and is cleaned up exactly once here.
+            // Drain any unhandled error so libqpdf does not emit a warning on cleanup.
             unsafe {
+                if qpdf_sys::qpdf_has_error(self.0) != 0 {
+                    let _ = qpdf_sys::qpdf_get_error(self.0);
+                }
                 qpdf_sys::qpdf_cleanup(&mut self.0);
             }
         }
@@ -368,7 +374,12 @@ fn map_read_unlock_error(source: &Path, err: QpdfReadError) -> UnlockResult {
     }
 }
 
-fn decrypt_pdf_sync(source: &Path, password: &str, mode: &OutputMode) -> UnlockResult {
+fn decrypt_pdf_sync(
+    source: &Path,
+    password: &str,
+    mode: &OutputMode,
+    cancelled: &AtomicBool,
+) -> UnlockResult {
     let final_path = match reserve_output(source, mode) {
         Ok(p) => p,
         Err(res) => return res,
@@ -392,6 +403,16 @@ fn decrypt_pdf_sync(source: &Path, password: &str, mode: &OutputMode) -> UnlockR
         return failed_unlock(source, kind, msg, Some(details));
     }
 
+    if cancelled.load(Ordering::Acquire) {
+        let _ = fs::remove_file(&temp_path);
+        return failed_unlock(
+            source,
+            UnlockErrorKind::Timeout,
+            "Timed out while unlocking this PDF.",
+            None,
+        );
+    }
+
     rename_temp_output(source, &temp_path, final_path.path())
 }
 
@@ -408,8 +429,10 @@ async fn decrypt_pdf_with_timeout(
     let owned_source = source.to_path_buf();
     let owned_password = password.to_string();
     let owned_mode = mode.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = Arc::clone(&cancelled);
     let join = tokio::task::spawn_blocking(move || {
-        decrypt_pdf_sync(&owned_source, &owned_password, &owned_mode)
+        decrypt_pdf_sync(&owned_source, &owned_password, &owned_mode, &worker_cancelled)
     });
     match tokio::time::timeout(timeout, join).await {
         Ok(Ok(result)) => result,
@@ -419,12 +442,15 @@ async fn decrypt_pdf_with_timeout(
             "Could not run the PDF decryption engine.",
             Some(join_err.to_string()),
         ),
-        Err(_) => failed_unlock(
-            source,
-            UnlockErrorKind::Timeout,
-            "Timed out while unlocking this PDF.",
-            None,
-        ),
+        Err(_) => {
+            cancelled.store(true, Ordering::Release);
+            failed_unlock(
+                source,
+                UnlockErrorKind::Timeout,
+                "Timed out while unlocking this PDF.",
+                None,
+            )
+        }
     }
 }
 
@@ -895,5 +921,90 @@ mod tests {
 
         assert!(!dec_ro.ok);
         assert_eq!(dec_ro.error_kind, Some(UnlockErrorKind::PermissionDenied));
+    }
+
+    #[tokio::test]
+    async fn inspect_pdf_with_timeout_returns_unreadable_timeout() {
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("plain.pdf");
+        write_fixture_pdf(&plain, EncryptionSpec::None);
+
+        let insp = inspect_pdf_with_timeout(&plain, Duration::ZERO).await;
+        assert_eq!(insp.status, PdfStatus::Unreadable);
+        assert!(insp
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Timed out"));
+    }
+
+    #[tokio::test]
+    async fn decrypt_pdf_with_timeout_prevents_ghost_output() {
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("plain.pdf");
+        write_fixture_pdf(&plain, EncryptionSpec::None);
+
+        let res = decrypt_pdf_with_timeout(
+            &plain,
+            "",
+            &OutputMode::BesideOriginal,
+            Duration::ZERO,
+        )
+        .await;
+        assert!(!res.ok);
+        assert_eq!(res.error_kind, Some(UnlockErrorKind::Timeout));
+        assert!(res.output_path.is_none());
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!dir.path().join("plain_unlocked.pdf").exists());
+        let leftover_tmp = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "temp file should be cleaned up after timeout");
+    }
+
+    #[test]
+    fn decrypt_pdf_sync_respects_cancelled_flag_and_removes_temp() {
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("plain.pdf");
+        write_fixture_pdf(&plain, EncryptionSpec::None);
+
+        let cancelled = AtomicBool::new(true);
+        let res = decrypt_pdf_sync(&plain, "", &OutputMode::BesideOriginal, &cancelled);
+        assert!(!res.ok);
+        assert_eq!(res.error_kind, Some(UnlockErrorKind::Timeout));
+        assert!(res.output_path.is_none());
+        assert!(!dir.path().join("plain_unlocked.pdf").exists());
+        let leftover_tmp = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "temp file should be removed when cancelled");
+    }
+
+    #[test]
+    fn write_decrypted_and_extract_encryption_summary_handle_edge_cases() {
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("plain.pdf");
+        write_fixture_pdf(&plain, EncryptionSpec::None);
+
+        let Ok(handle) = read_pdf(&plain, "") else {
+            panic!("read_pdf must succeed on plain fixture");
+        };
+        assert_eq!(extract_encryption_summary(&handle), None);
+
+        let nul_err = write_decrypted(&handle, Path::new("bad\0out.pdf"));
+        assert!(matches!(nul_err, Err((UnlockErrorKind::IoError, _, _))));
+
+        let missing_parent = dir.path().join("no_such_dir").join("out.pdf");
+        let init_err = write_decrypted(&handle, &missing_parent);
+        assert!(matches!(init_err, Err((UnlockErrorKind::IoError, _, _))));
+
+        // Exercise QPdfHandle::drop draining a pending error without emitting a warning.
+        let uninit = QPdfHandle::new().unwrap();
+        let _ = unsafe { qpdf_sys::qpdf_get_num_pages(uninit.0) };
+        assert!(unsafe { qpdf_sys::qpdf_has_error(uninit.0) } != 0);
+        drop(uninit);
     }
 }
