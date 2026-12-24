@@ -1,114 +1,155 @@
 use crate::models::{OutputMode, PdfInspection, PdfStatus, UnlockErrorKind, UnlockResult};
-use crate::output::{make_temp_path, resolve_unlocked_path};
+use crate::output::{make_temp_path, resolve_unlocked_path, ReservedOutputPath};
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::Path;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 const QPDF_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+struct QPdfHandle(qpdf_sys::qpdf_data);
 
-/// Resolves the bundled `qpdf` sidecar binary:
-/// 1. Beside the current executable (Tauri bundled runtime: `qpdf[.exe]`)
-/// 2. In `src-tauri/binaries/qpdf-<target>[.exe]` (local `cargo test` / dev)
-/// 3. `qpdf` on system `PATH`
-pub fn resolve_qpdf_binary() -> io::Result<PathBuf> {
-    let exe_name = if cfg!(windows) { "qpdf.exe" } else { "qpdf" };
-
-    if let Ok(curr_exe) = std::env::current_exe() {
-        if let Some(dir) = curr_exe.parent() {
-            let sibling = dir.join(exe_name);
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
+impl QPdfHandle {
+    fn new() -> Option<Self> {
+        // SAFETY: `qpdf_init` takes no arguments and returns an owned handle or null on OOM.
+        let ptr = unsafe { qpdf_sys::qpdf_init() };
+        if ptr.is_null() {
+            return None;
         }
+        // SAFETY: `ptr` is non-null and exclusively owned by this handle.
+        unsafe {
+            qpdf_sys::qpdf_silence_errors(ptr);
+            qpdf_sys::qpdf_set_suppress_warnings(ptr, qpdf_sys::QPDF_TRUE as qpdf_sys::QPDF_BOOL);
+        }
+        Some(Self(ptr))
     }
 
-    let dev_binaries = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
-    if let Ok(entries) = fs::read_dir(&dev_binaries) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            let matches = if cfg!(windows) {
-                name_str.starts_with("qpdf-") && name_str.ends_with(".exe")
+    fn take_error(&self) -> (qpdf_sys::qpdf_error_code_e, String) {
+        // SAFETY: `self.0` is initialized and valid; returned error text is copied before any
+        // subsequent libqpdf call can invalidate its internal buffer.
+        unsafe {
+            let err = qpdf_sys::qpdf_get_error(self.0);
+            if err.is_null() {
+                return (qpdf_sys::qpdf_error_code_e_qpdf_e_internal, String::new());
+            }
+            let code = qpdf_sys::qpdf_get_error_code(self.0, err);
+            let text_ptr = qpdf_sys::qpdf_get_error_full_text(self.0, err);
+            let text = if text_ptr.is_null() {
+                String::new()
             } else {
-                name_str.starts_with("qpdf-") && !name_str.ends_with(".exe")
+                CStr::from_ptr(text_ptr).to_string_lossy().into_owned()
             };
-            if matches && entry.path().is_file() {
-                return Ok(entry.path());
-            }
+            (code, text)
         }
     }
 
-    Ok(PathBuf::from(exe_name))
+    fn check_error(
+        &self,
+        status: qpdf_sys::QPDF_ERROR_CODE,
+    ) -> Result<(), (qpdf_sys::qpdf_error_code_e, String)> {
+        let error_bit = qpdf_sys::QPDF_ERRORS as qpdf_sys::QPDF_ERROR_CODE;
+        // SAFETY: `self.0` is a valid owned handle.
+        let has_err = (status & error_bit) != 0 || unsafe { qpdf_sys::qpdf_has_error(self.0) } != 0;
+        if has_err {
+            Err(self.take_error())
+        } else {
+            Ok(())
+        }
+    }
 }
 
-struct QpdfOutput {
-    code: i32,
-    stdout: String,
-    stderr: String,
+impl Drop for QPdfHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` came from `qpdf_init` and is cleaned up exactly once here.
+            unsafe {
+                qpdf_sys::qpdf_cleanup(&mut self.0);
+            }
+        }
+    }
 }
 
-async fn run_qpdf_with_timeout(
-    qpdf_bin: &Path,
-    args: &[&str],
-    stdin_password: &str,
-    timeout: Duration,
-) -> Result<QpdfOutput, UnlockErrorKind> {
-    let mut cmd = Command::new(qpdf_bin);
-    cmd.args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+enum QpdfReadError {
+    InvalidPassword,
+    Damaged(String),
+    IoError(String),
+}
 
-    #[cfg(windows)]
+fn classify_read_error(code: qpdf_sys::qpdf_error_code_e, text: String) -> QpdfReadError {
+    let lower = text.to_ascii_lowercase();
+    if code == qpdf_sys::qpdf_error_code_e_qpdf_e_password
+        || lower.contains("invalid password")
+        || lower.contains("incorrect password")
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        QpdfReadError::InvalidPassword
+    } else if code == qpdf_sys::qpdf_error_code_e_qpdf_e_system {
+        QpdfReadError::IoError(text)
+    } else {
+        QpdfReadError::Damaged(text)
     }
+}
 
-    let mut child = cmd.spawn().map_err(|_| UnlockErrorKind::IoError)?;
+fn read_pdf(path: &Path, password: &str) -> Result<QPdfHandle, QpdfReadError> {
+    let path_str = path.to_string_lossy();
+    let c_path = CString::new(path_str.as_ref())
+        .map_err(|_| QpdfReadError::IoError("Invalid path containing NUL byte.".to_string()))?;
+    let c_password = CString::new(password).map_err(|_| QpdfReadError::InvalidPassword)?;
+    let handle = QPdfHandle::new()
+        .ok_or_else(|| QpdfReadError::IoError("Failed to initialize PDF engine.".to_string()))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_password.as_bytes()).await;
-        let _ = stdin.shutdown().await;
+    // SAFETY: `handle.0`, `c_path`, and `c_password` are valid and null-terminated for this call.
+    let status = unsafe { qpdf_sys::qpdf_read(handle.0, c_path.as_ptr(), c_password.as_ptr()) };
+    handle
+        .check_error(status)
+        .map_err(|(code, text)| classify_read_error(code, text))?;
+
+    Ok(handle)
+}
+
+fn is_encrypted(handle: &QPdfHandle) -> bool {
+    // SAFETY: `handle.0` has completed a successful `qpdf_read`.
+    unsafe { qpdf_sys::qpdf_is_encrypted(handle.0) != 0 }
+}
+
+fn encryption_summary_from_r(r_val: i32) -> String {
+    match r_val {
+        2 => "RC4-40".to_string(),
+        3 => "RC4-128".to_string(),
+        4 => "AES-128 / RC4-128".to_string(),
+        5 | 6 => "AES-256".to_string(),
+        other => format!("PDF Encryption (R={other})"),
     }
-
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| UnlockErrorKind::Timeout)?
-        .map_err(|_| UnlockErrorKind::IoError)?;
-
-    Ok(QpdfOutput {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
 }
 
-fn extract_encryption_summary(stdout: &str) -> Option<String> {
-    let r_line = stdout.lines().find(|l| l.trim_start().starts_with("R = "))?;
-    let r_val = r_line.trim().trim_start_matches("R = ").trim();
-    let label = match r_val {
-        "2" => "RC4-40",
-        "3" => "RC4-128",
-        "4" => "AES-128 / RC4-128",
-        "5" | "6" => "AES-256",
-        other => return Some(format!("PDF Encryption (R={other})")),
-    };
-    Some(label.to_string())
+fn extract_encryption_summary(handle: &QPdfHandle) -> Option<String> {
+    // SAFETY: `handle.0` has completed a successful `qpdf_read`. Per qpdf-c.h, dictionary keys
+    // must use a canonical leading slash.
+    unsafe {
+        let trailer = qpdf_sys::qpdf_get_trailer(handle.0);
+        if qpdf_sys::qpdf_oh_is_initialized(handle.0, trailer) == 0 {
+            return None;
+        }
+        let encrypt = qpdf_sys::qpdf_oh_get_key_if_dict(handle.0, trailer, c"/Encrypt".as_ptr());
+        if qpdf_sys::qpdf_oh_is_initialized(handle.0, encrypt) == 0
+            || qpdf_sys::qpdf_oh_is_dictionary(handle.0, encrypt) == 0
+        {
+            return None;
+        }
+        let r_obj = qpdf_sys::qpdf_oh_get_key(handle.0, encrypt, c"/R".as_ptr());
+        if qpdf_sys::qpdf_oh_is_integer(handle.0, r_obj) == 0 {
+            return None;
+        }
+        let r_val = qpdf_sys::qpdf_oh_get_int_value_as_int(handle.0, r_obj);
+        if qpdf_sys::qpdf_has_error(handle.0) != 0 {
+            let _ = handle.take_error();
+            return None;
+        }
+        Some(encryption_summary_from_r(r_val))
+    }
 }
 
-pub async fn inspect_pdf(qpdf_bin: &Path, path: &Path) -> PdfInspection {
-    inspect_pdf_with_timeout(qpdf_bin, path, QPDF_TIMEOUT).await
-}
-
-async fn inspect_pdf_with_timeout(qpdf_bin: &Path, path: &Path, timeout: Duration) -> PdfInspection {
+fn base_inspection(path: &Path, status: PdfStatus) -> PdfInspection {
     let path_str = path.to_string_lossy().into_owned();
     let file_name = path
         .file_name()
@@ -120,363 +161,608 @@ async fn inspect_pdf_with_timeout(qpdf_bin: &Path, path: &Path, timeout: Duratio
         .unwrap_or_default();
     let file_size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
-    let args = ["--show-encryption", "--password-file=-", "--", &path_str];
-    match run_qpdf_with_timeout(qpdf_bin, &args, "", timeout).await {
-        Ok(out) => {
-            if out.stdout.contains("File is not encrypted") && (out.code == 0 || out.code == 3) {
-                PdfInspection {
-                    path: path_str,
-                    file_name,
-                    parent_dir,
-                    file_size_bytes,
-                    status: PdfStatus::Ready,
-                    encryption_summary: None,
-                    error_message: None,
-                    error_details: None,
-                }
-            } else if out.stdout.contains("Incorrect password supplied")
-                || (out.code == 2 && out.stderr.to_ascii_lowercase().contains("invalid password"))
-            {
-                PdfInspection {
-                    path: path_str,
-                    file_name,
-                    parent_dir,
-                    file_size_bytes,
-                    status: PdfStatus::PasswordRequired,
-                    encryption_summary: extract_encryption_summary(&out.stdout),
-                    error_message: None,
-                    error_details: None,
-                }
-            } else if out.code == 0 || out.code == 3 {
-                PdfInspection {
-                    path: path_str,
-                    file_name,
-                    parent_dir,
-                    file_size_bytes,
-                    status: PdfStatus::Restricted,
-                    encryption_summary: extract_encryption_summary(&out.stdout),
-                    error_message: None,
-                    error_details: None,
-                }
-            } else {
-                PdfInspection {
-                    path: path_str,
-                    file_name,
-                    parent_dir,
-                    file_size_bytes,
-                    status: PdfStatus::Unreadable,
-                    encryption_summary: None,
-                    error_message: Some("File is damaged or not a valid PDF.".to_string()),
-                    error_details: Some(out.stderr.trim().to_string()),
-                }
-            }
-        }
-        Err(UnlockErrorKind::Timeout) => PdfInspection {
-            path: path_str,
-            file_name,
-            parent_dir,
-            file_size_bytes,
-            status: PdfStatus::Unreadable,
-            encryption_summary: None,
-            error_message: Some("Timed out while inspecting this PDF.".to_string()),
-            error_details: Some("qpdf exceeded the 60-second inspection timeout.".to_string()),
-        },
-        Err(_) => PdfInspection {
-            path: path_str,
-            file_name,
-            parent_dir,
-            file_size_bytes,
-            status: PdfStatus::Unreadable,
-            encryption_summary: None,
-            error_message: Some("Could not run the PDF inspection engine.".to_string()),
-            error_details: Some(format!("Failed to launch {}", qpdf_bin.display())),
-        },
+    PdfInspection {
+        path: path_str,
+        file_name,
+        parent_dir,
+        file_size_bytes,
+        status,
+        encryption_summary: None,
+        error_message: None,
+        error_details: None,
     }
 }
 
-pub async fn decrypt_pdf(
-    qpdf_bin: &Path,
-    source: &Path,
-    password: &str,
-    mode: &OutputMode,
-) -> UnlockResult {
-    decrypt_pdf_with_timeout(qpdf_bin, source, password, mode, QPDF_TIMEOUT).await
+fn unreadable_inspection(path: &Path, message: &str, details: Option<String>) -> PdfInspection {
+    let mut insp = base_inspection(path, PdfStatus::Unreadable);
+    insp.error_message = Some(message.to_string());
+    insp.error_details = details;
+    insp
 }
 
-async fn decrypt_pdf_with_timeout(
-    qpdf_bin: &Path,
+fn inspect_pdf_sync(path: &Path) -> PdfInspection {
+    match read_pdf(path, "") {
+        Ok(handle) if !is_encrypted(&handle) => base_inspection(path, PdfStatus::Ready),
+        Ok(handle) => {
+            let mut insp = base_inspection(path, PdfStatus::Restricted);
+            insp.encryption_summary = extract_encryption_summary(&handle);
+            insp
+        }
+        Err(QpdfReadError::InvalidPassword) => base_inspection(path, PdfStatus::PasswordRequired),
+        Err(QpdfReadError::Damaged(details) | QpdfReadError::IoError(details)) => {
+            unreadable_inspection(
+                path,
+                "File is damaged or not a valid PDF.",
+                Some(details.trim().to_string()),
+            )
+        }
+    }
+}
+
+pub async fn inspect_pdf(path: &Path) -> PdfInspection {
+    inspect_pdf_with_timeout(path, QPDF_TIMEOUT).await
+}
+
+async fn inspect_pdf_with_timeout(path: &Path, timeout: Duration) -> PdfInspection {
+    let owned = path.to_path_buf();
+    let join = tokio::task::spawn_blocking(move || inspect_pdf_sync(&owned));
+    match tokio::time::timeout(timeout, join).await {
+        Ok(Ok(inspection)) => inspection,
+        Ok(Err(join_err)) => unreadable_inspection(
+            path,
+            "Could not run the PDF inspection engine.",
+            Some(join_err.to_string()),
+        ),
+        Err(_) => unreadable_inspection(
+            path,
+            "Timed out while inspecting this PDF.",
+            Some("qpdf exceeded the 60-second inspection timeout.".to_string()),
+        ),
+    }
+}
+
+fn failed_unlock(
     source: &Path,
-    password: &str,
-    mode: &OutputMode,
-    timeout: Duration,
+    kind: UnlockErrorKind,
+    message: &str,
+    details: Option<String>,
 ) -> UnlockResult {
-    let source_str = source.to_string_lossy().into_owned();
-    let final_path = match resolve_unlocked_path(source, mode) {
-        Ok(p) => p,
+    UnlockResult {
+        source_path: source.to_string_lossy().into_owned(),
+        ok: false,
+        output_path: None,
+        error_kind: Some(kind),
+        error_message: Some(message.to_string()),
+        error_details: details,
+    }
+}
+
+fn is_permission_denied_text(lower: &str) -> bool {
+    lower.contains("permission denied") || lower.contains("access is denied")
+}
+
+fn reserve_output(source: &Path, mode: &OutputMode) -> Result<ReservedOutputPath, UnlockResult> {
+    resolve_unlocked_path(source, mode).map_err(|e| {
+        let (kind, msg) = if e.kind() == io::ErrorKind::PermissionDenied {
+            (
+                UnlockErrorKind::PermissionDenied,
+                "Cannot write to this folder — choose a custom Output Folder below.".to_string(),
+            )
+        } else {
+            (
+                UnlockErrorKind::IoError,
+                format!("Could not prepare output path: {e}"),
+            )
+        };
+        failed_unlock(source, kind, &msg, Some(e.to_string()))
+    })
+}
+
+fn classify_write_error(
+    code: qpdf_sys::qpdf_error_code_e,
+    details: &str,
+) -> (UnlockErrorKind, &'static str) {
+    let lower = details.to_ascii_lowercase();
+    if is_permission_denied_text(&lower) {
+        (
+            UnlockErrorKind::PermissionDenied,
+            "Cannot write to this folder — choose a custom Output Folder below.",
+        )
+    } else if code == qpdf_sys::qpdf_error_code_e_qpdf_e_system {
+        (
+            UnlockErrorKind::IoError,
+            "Cannot write to this folder — choose a custom Output Folder below.",
+        )
+    } else {
+        (
+            UnlockErrorKind::Corrupted,
+            "Could not decrypt this PDF — file may be damaged.",
+        )
+    }
+}
+
+fn write_decrypted(handle: &QPdfHandle, temp_path: &Path) -> Result<(), (UnlockErrorKind, &'static str, String)> {
+    let temp_str = temp_path.to_string_lossy();
+    let c_temp = CString::new(temp_str.as_ref()).map_err(|_| {
+        (
+            UnlockErrorKind::IoError,
+            "Could not prepare output path.",
+            "Invalid output path containing NUL byte.".to_string(),
+        )
+    })?;
+
+    // SAFETY: `handle.0` is loaded via `qpdf_read` and `c_temp` is valid and null-terminated.
+    let init_status = unsafe { qpdf_sys::qpdf_init_write(handle.0, c_temp.as_ptr()) };
+    handle.check_error(init_status).map_err(|(code, text)| {
+        let (kind, msg) = classify_write_error(code, &text);
+        (kind, msg, text.trim().to_string())
+    })?;
+
+    // SAFETY: `qpdf_set_preserve_encryption` must follow `qpdf_init_write` so write options persist.
+    unsafe {
+        qpdf_sys::qpdf_set_preserve_encryption(handle.0, qpdf_sys::QPDF_FALSE as qpdf_sys::QPDF_BOOL);
+    }
+
+    // SAFETY: `handle.0` is initialized for writing to `temp_path`.
+    let write_status = unsafe { qpdf_sys::qpdf_write(handle.0) };
+    handle.check_error(write_status).map_err(|(code, text)| {
+        let (kind, msg) = classify_write_error(code, &text);
+        (kind, msg, text.trim().to_string())
+    })
+}
+
+fn rename_temp_output(source: &Path, temp_path: &Path, final_path: &Path) -> UnlockResult {
+    match fs::rename(temp_path, final_path) {
+        Ok(()) => UnlockResult {
+            source_path: source.to_string_lossy().into_owned(),
+            ok: true,
+            output_path: Some(final_path.to_string_lossy().into_owned()),
+            error_kind: None,
+            error_message: None,
+            error_details: None,
+        },
         Err(e) => {
+            let _ = fs::remove_file(temp_path);
             let kind = if e.kind() == io::ErrorKind::PermissionDenied {
                 UnlockErrorKind::PermissionDenied
             } else {
                 UnlockErrorKind::IoError
             };
-            let msg = if kind == UnlockErrorKind::PermissionDenied {
-                "Cannot write to this folder — choose a custom Output Folder below.".to_string()
-            } else {
-                format!("Could not prepare output path: {e}")
-            };
-            return UnlockResult {
-                source_path: source_str,
-                ok: false,
-                output_path: None,
-                error_kind: Some(kind),
-                error_message: Some(msg),
-                error_details: Some(e.to_string()),
-            };
-        }
-    };
-
-    let temp_path = make_temp_path(final_path.path());
-    let temp_str = temp_path.to_string_lossy().into_owned();
-    let args = [
-        "--decrypt",
-        "--password-file=-",
-        "--",
-        &source_str,
-        &temp_str,
-    ];
-
-    match run_qpdf_with_timeout(qpdf_bin, &args, password, timeout).await {
-        Ok(out) if out.code == 0 || out.code == 3 => match fs::rename(&temp_path, final_path.path()) {
-            Ok(_) => UnlockResult {
-                source_path: source_str,
-                ok: true,
-                output_path: Some(final_path.path().to_string_lossy().into_owned()),
-                error_kind: None,
-                error_message: None,
-                error_details: None,
-            },
-            Err(e) => {
-                let _ = fs::remove_file(&temp_path);
-                let kind = if e.kind() == io::ErrorKind::PermissionDenied {
-                    UnlockErrorKind::PermissionDenied
-                } else {
-                    UnlockErrorKind::IoError
-                };
-                UnlockResult {
-                    source_path: source_str,
-                    ok: false,
-                    output_path: None,
-                    error_kind: Some(kind),
-                    error_message: Some(
-                        "Cannot write to this folder — choose a custom Output Folder below."
-                            .to_string(),
-                    ),
-                    error_details: Some(e.to_string()),
-                }
-            }
-        },
-        Ok(out) => {
-            let _ = fs::remove_file(&temp_path);
-            let lower = out.stderr.to_ascii_lowercase();
-            let (kind, msg) = if out.code == 2 && lower.contains("invalid password") {
-                (
-                    UnlockErrorKind::WrongPassword,
-                    "Incorrect password — please try again.".to_string(),
-                )
-            } else if lower.contains("permission denied") || lower.contains("access is denied") {
-                (
-                    UnlockErrorKind::PermissionDenied,
-                    "Cannot write to this folder — choose a custom Output Folder below.".to_string(),
-                )
-            } else {
-                (
-                    UnlockErrorKind::Corrupted,
-                    "Could not decrypt this PDF — file may be damaged.".to_string(),
-                )
-            };
-            UnlockResult {
-                source_path: source_str,
-                ok: false,
-                output_path: None,
-                error_kind: Some(kind),
-                error_message: Some(msg),
-                error_details: Some(out.stderr.trim().to_string()),
-            }
-        }
-        Err(kind) => {
-            let _ = fs::remove_file(&temp_path);
-            let msg = match kind {
-                UnlockErrorKind::Timeout => "Timed out while unlocking this PDF.".to_string(),
-                _ => "Could not run the PDF decryption engine.".to_string(),
-            };
-            UnlockResult {
-                source_path: source_str,
-                ok: false,
-                output_path: None,
-                error_kind: Some(kind),
-                error_message: Some(msg),
-                error_details: None,
-            }
+            failed_unlock(
+                source,
+                kind,
+                "Cannot write to this folder — choose a custom Output Folder below.",
+                Some(e.to_string()),
+            )
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::{PdfStatus, UnlockErrorKind};
-    use std::fs;
-    use std::process::Command;
-    use tempfile::tempdir;
+fn map_read_unlock_error(source: &Path, err: QpdfReadError) -> UnlockResult {
+    match err {
+        QpdfReadError::InvalidPassword => failed_unlock(
+            source,
+            UnlockErrorKind::WrongPassword,
+            "Incorrect password — please try again.",
+            None,
+        ),
+        QpdfReadError::IoError(details) => {
+            let kind = if is_permission_denied_text(&details.to_ascii_lowercase()) {
+                UnlockErrorKind::PermissionDenied
+            } else {
+                UnlockErrorKind::IoError
+            };
+            failed_unlock(
+                source,
+                kind,
+                "Could not read this PDF.",
+                Some(details.trim().to_string()),
+            )
+        }
+        QpdfReadError::Damaged(details) => failed_unlock(
+            source,
+            UnlockErrorKind::Corrupted,
+            "Could not decrypt this PDF — file may be damaged.",
+            Some(details.trim().to_string()),
+        ),
+    }
+}
 
-    fn generate_fixtures(dir: &Path, qpdf: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+fn decrypt_pdf_sync(source: &Path, password: &str, mode: &OutputMode) -> UnlockResult {
+    let final_path = match reserve_output(source, mode) {
+        Ok(p) => p,
+        Err(res) => return res,
+    };
+
+    let temp_path = make_temp_path(final_path.path());
+    let handle = match read_pdf(source, password) {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_path);
+            return map_read_unlock_error(source, err);
+        }
+    };
+
+    let write_res = write_decrypted(&handle, &temp_path);
+    // Drop handle before renaming or deleting temp_path so Windows releases open file handles.
+    drop(handle);
+
+    if let Err((kind, msg, details)) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return failed_unlock(source, kind, msg, Some(details));
+    }
+
+    rename_temp_output(source, &temp_path, final_path.path())
+}
+
+pub async fn decrypt_pdf(source: &Path, password: &str, mode: &OutputMode) -> UnlockResult {
+    decrypt_pdf_with_timeout(source, password, mode, QPDF_TIMEOUT).await
+}
+
+async fn decrypt_pdf_with_timeout(
+    source: &Path,
+    password: &str,
+    mode: &OutputMode,
+    timeout: Duration,
+) -> UnlockResult {
+    let owned_source = source.to_path_buf();
+    let owned_password = password.to_string();
+    let owned_mode = mode.clone();
+    let join = tokio::task::spawn_blocking(move || {
+        decrypt_pdf_sync(&owned_source, &owned_password, &owned_mode)
+    });
+    match tokio::time::timeout(timeout, join).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(join_err)) => failed_unlock(
+            source,
+            UnlockErrorKind::IoError,
+            "Could not run the PDF decryption engine.",
+            Some(join_err.to_string()),
+        ),
+        Err(_) => failed_unlock(
+            source,
+            UnlockErrorKind::Timeout,
+            "Timed out while unlocking this PDF.",
+            None,
+        ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::path::PathBuf;
+
+    pub(crate) enum EncryptionSpec<'a> {
+        None,
+        R2 { user: &'a str, owner: &'a str },
+        R3 { user: &'a str, owner: &'a str },
+        R4Aes { user: &'a str, owner: &'a str },
+        R5 { user: &'a str, owner: &'a str },
+        R6 { user: &'a str, owner: &'a str },
+    }
+
+    pub(crate) fn write_fixture_pdf(path: &Path, spec: EncryptionSpec<'_>) {
+        let handle = QPdfHandle::new().expect("qpdf_init must succeed");
+        let c_path = CString::new(path.to_string_lossy().as_ref()).unwrap();
+
+        unsafe {
+            handle
+                .check_error(qpdf_sys::qpdf_empty_pdf(handle.0))
+                .expect("qpdf_empty_pdf must succeed");
+            handle
+                .check_error(qpdf_sys::qpdf_init_write(handle.0, c_path.as_ptr()))
+                .expect("qpdf_init_write must succeed");
+
+            match spec {
+                EncryptionSpec::None => {}
+                EncryptionSpec::R2 { user, owner } => {
+                    let u = CString::new(user).unwrap();
+                    let o = CString::new(owner).unwrap();
+                    qpdf_sys::qpdf_set_r2_encryption_parameters_insecure(
+                        handle.0,
+                        u.as_ptr(),
+                        o.as_ptr(),
+                        1,
+                        1,
+                        1,
+                        1,
+                    );
+                }
+                EncryptionSpec::R3 { user, owner } => {
+                    let u = CString::new(user).unwrap();
+                    let o = CString::new(owner).unwrap();
+                    qpdf_sys::qpdf_set_r3_encryption_parameters_insecure(
+                        handle.0,
+                        u.as_ptr(),
+                        o.as_ptr(),
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        qpdf_sys::qpdf_r3_print_e_qpdf_r3p_full,
+                    );
+                }
+                EncryptionSpec::R4Aes { user, owner } => {
+                    let u = CString::new(user).unwrap();
+                    let o = CString::new(owner).unwrap();
+                    qpdf_sys::qpdf_set_r4_encryption_parameters_insecure(
+                        handle.0,
+                        u.as_ptr(),
+                        o.as_ptr(),
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        qpdf_sys::qpdf_r3_print_e_qpdf_r3p_full,
+                        1,
+                        1,
+                    );
+                }
+                EncryptionSpec::R5 { user, owner } => {
+                    let u = CString::new(user).unwrap();
+                    let o = CString::new(owner).unwrap();
+                    qpdf_sys::qpdf_set_r5_encryption_parameters2(
+                        handle.0,
+                        u.as_ptr(),
+                        o.as_ptr(),
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        qpdf_sys::qpdf_r3_print_e_qpdf_r3p_full,
+                        1,
+                    );
+                }
+                EncryptionSpec::R6 { user, owner } => {
+                    let u = CString::new(user).unwrap();
+                    let o = CString::new(owner).unwrap();
+                    qpdf_sys::qpdf_set_r6_encryption_parameters2(
+                        handle.0,
+                        u.as_ptr(),
+                        o.as_ptr(),
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        qpdf_sys::qpdf_r3_print_e_qpdf_r3p_full,
+                        1,
+                    );
+                }
+            }
+
+            handle
+                .check_error(qpdf_sys::qpdf_write(handle.0))
+                .expect("qpdf_write must succeed");
+        }
+    }
+
+    pub(crate) fn generate_fixtures(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
         let plain = dir.join("plain.pdf");
         let restricted = dir.join("restricted.pdf");
         let user_aes256 = dir.join("user_aes256.pdf");
         let user_rc4 = dir.join("user_rc4.pdf");
         let corrupt = dir.join("corrupt.pdf");
 
-        let status = Command::new(qpdf)
-            .args(["--empty", "--", plain.to_str().unwrap()])
-            .status()
-            .expect("qpdf must run to generate plain fixture");
-        assert!(status.success());
-
-        // Permissions-only (empty user password, non-empty owner password)
-        let status = Command::new(qpdf)
-            .args([
-                "--encrypt", "", "owner-secret", "256", "--",
-                plain.to_str().unwrap(),
-                restricted.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
-
-        // User-password AES-256 (R=6)
-        let status = Command::new(qpdf)
-            .args([
-                "--encrypt", "open123", "owner123", "256", "--",
-                plain.to_str().unwrap(),
-                user_aes256.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
-
-        // User-password RC4-128 legacy (qpdf 11+ requires --allow-weak-crypto to emit RC4)
-        let status = Command::new(qpdf)
-            .args([
-                "--allow-weak-crypto",
-                "--encrypt", "legacy99", "owner99", "128", "--use-aes=n", "--",
-                plain.to_str().unwrap(),
-                user_rc4.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
-
+        write_fixture_pdf(&plain, EncryptionSpec::None);
+        write_fixture_pdf(
+            &restricted,
+            EncryptionSpec::R6 {
+                user: "",
+                owner: "owner-secret",
+            },
+        );
+        write_fixture_pdf(
+            &user_aes256,
+            EncryptionSpec::R6 {
+                user: "open123",
+                owner: "owner123",
+            },
+        );
+        write_fixture_pdf(
+            &user_rc4,
+            EncryptionSpec::R3 {
+                user: "legacy99",
+                owner: "owner99",
+            },
+        );
         fs::write(&corrupt, b"this is definitely not a valid pdf").unwrap();
 
         (plain, restricted, user_aes256, user_rc4, corrupt)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{generate_fixtures, write_fixture_pdf, EncryptionSpec};
+    use super::*;
+    use crate::models::{PdfStatus, UnlockErrorKind};
+    use std::path::PathBuf;
+    use tempfile::tempdir;
 
     #[tokio::test]
     async fn inspects_all_five_fixture_types_accurately() {
-        let qpdf = resolve_qpdf_binary().expect("qpdf sidecar must exist (run `npm run fetch:qpdf`)");
         let dir = tempdir().unwrap();
-        let (plain, restricted, user_aes256, user_rc4, corrupt) = generate_fixtures(dir.path(), &qpdf);
+        let (plain, restricted, user_aes256, user_rc4, corrupt) = generate_fixtures(dir.path());
 
-        assert_eq!(inspect_pdf(&qpdf, &plain).await.status, PdfStatus::Ready);
-        assert_eq!(inspect_pdf(&qpdf, &restricted).await.status, PdfStatus::Restricted);
-        assert_eq!(inspect_pdf(&qpdf, &user_aes256).await.status, PdfStatus::PasswordRequired);
-        assert_eq!(inspect_pdf(&qpdf, &user_rc4).await.status, PdfStatus::PasswordRequired);
-        assert_eq!(inspect_pdf(&qpdf, &corrupt).await.status, PdfStatus::Unreadable);
+        assert_eq!(inspect_pdf(&plain).await.status, PdfStatus::Ready);
+        let rest_insp = inspect_pdf(&restricted).await;
+        assert_eq!(rest_insp.status, PdfStatus::Restricted);
+        assert_eq!(rest_insp.encryption_summary.as_deref(), Some("AES-256"));
+
+        let aes_insp = inspect_pdf(&user_aes256).await;
+        assert_eq!(aes_insp.status, PdfStatus::PasswordRequired);
+        assert!(aes_insp.error_message.is_none());
+        assert!(aes_insp.error_details.is_none());
+
+        assert_eq!(
+            inspect_pdf(&user_rc4).await.status,
+            PdfStatus::PasswordRequired
+        );
+        let corrupt_insp = inspect_pdf(&corrupt).await;
+        assert_eq!(corrupt_insp.status, PdfStatus::Unreadable);
+        assert_eq!(
+            corrupt_insp.error_message.as_deref(),
+            Some("File is damaged or not a valid PDF.")
+        );
+        assert!(corrupt_insp.error_details.is_some());
     }
 
     #[tokio::test]
-    async fn decrypts_restricted_and_password_protected_and_rejects_wrong_password() {
-        let qpdf = resolve_qpdf_binary().unwrap();
+    async fn inspects_restricted_encryption_summaries_for_all_supported_revisions() {
         let dir = tempdir().unwrap();
-        let (_plain, restricted, user_aes256, user_rc4, _corrupt) = generate_fixtures(dir.path(), &qpdf);
+        let cases = [
+            (
+                "r2.pdf",
+                EncryptionSpec::R2 {
+                    user: "",
+                    owner: "o",
+                },
+                "RC4-40",
+            ),
+            (
+                "r3.pdf",
+                EncryptionSpec::R3 {
+                    user: "",
+                    owner: "o",
+                },
+                "RC4-128",
+            ),
+            (
+                "r4.pdf",
+                EncryptionSpec::R4Aes {
+                    user: "",
+                    owner: "o",
+                },
+                "AES-128 / RC4-128",
+            ),
+            (
+                "r5.pdf",
+                EncryptionSpec::R5 {
+                    user: "",
+                    owner: "o",
+                },
+                "AES-256",
+            ),
+            (
+                "r6.pdf",
+                EncryptionSpec::R6 {
+                    user: "",
+                    owner: "o",
+                },
+                "AES-256",
+            ),
+        ];
 
-        // 1. Restricted unlocks with empty password
-        let r1 = decrypt_pdf(&qpdf, &restricted, "", &OutputMode::BesideOriginal).await;
+        for (name, spec, expected) in cases {
+            let p = dir.path().join(name);
+            write_fixture_pdf(&p, spec);
+            let insp = inspect_pdf(&p).await;
+            assert_eq!(insp.status, PdfStatus::Restricted, "failed for {name}");
+            assert_eq!(
+                insp.encryption_summary.as_deref(),
+                Some(expected),
+                "wrong summary for {name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn decrypts_beside_original_and_custom_folder_and_rejects_wrong_password() {
+        let dir = tempdir().unwrap();
+        let out_dir = tempdir().unwrap();
+        let (_plain, restricted, user_aes256, user_rc4, _corrupt) = generate_fixtures(dir.path());
+
+        let r1 = decrypt_pdf(&restricted, "", &OutputMode::BesideOriginal).await;
         assert!(r1.ok, "restricted unlock failed: {:?}", r1);
         let out1 = PathBuf::from(r1.output_path.unwrap());
-        assert_eq!(inspect_pdf(&qpdf, &out1).await.status, PdfStatus::Ready);
+        assert_eq!(inspect_pdf(&out1).await.status, PdfStatus::Ready);
 
-        // 2. Wrong password returns WrongPassword and leaves no .tmp files
-        let bad = decrypt_pdf(&qpdf, &user_aes256, "wrongpass", &OutputMode::BesideOriginal).await;
+        let wrong_secret = "super-wrong-secret-999";
+        let bad = decrypt_pdf(&user_aes256, wrong_secret, &OutputMode::BesideOriginal).await;
         assert!(!bad.ok);
         assert_eq!(bad.error_kind, Some(UnlockErrorKind::WrongPassword));
+        assert!(!bad
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains(wrong_secret));
+        assert!(!bad
+            .error_details
+            .as_deref()
+            .unwrap_or_default()
+            .contains(wrong_secret));
         let leftover_tmp = fs::read_dir(dir.path())
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!leftover_tmp, "temp file should be cleaned up on failure");
 
-        // 3. Correct AES-256 and RC4-128 passwords succeed and produce Ready PDFs
-        let r2 = decrypt_pdf(&qpdf, &user_aes256, "open123", &OutputMode::BesideOriginal).await;
-        assert!(r2.ok);
-        assert_eq!(
-            inspect_pdf(&qpdf, Path::new(&r2.output_path.unwrap())).await.status,
-            PdfStatus::Ready
-        );
+        let custom_mode = OutputMode::CustomFolder {
+            folder: out_dir.path().to_string_lossy().into_owned(),
+        };
+        let r2 = decrypt_pdf(&user_aes256, "open123", &custom_mode).await;
+        assert!(r2.ok, "aes256 unlock failed: {:?}", r2);
+        let out2 = PathBuf::from(r2.output_path.unwrap());
+        assert_eq!(out2.parent(), Some(out_dir.path()));
+        assert_eq!(inspect_pdf(&out2).await.status, PdfStatus::Ready);
 
-        let r3 = decrypt_pdf(&qpdf, &user_rc4, "legacy99", &OutputMode::BesideOriginal).await;
-        assert!(r3.ok);
+        let r3 = decrypt_pdf(&user_rc4, "legacy99", &OutputMode::BesideOriginal).await;
+        assert!(r3.ok, "rc4 unlock failed: {:?}", r3);
         assert_eq!(
-            inspect_pdf(&qpdf, Path::new(&r3.output_path.unwrap())).await.status,
+            inspect_pdf(Path::new(&r3.output_path.unwrap())).await.status,
             PdfStatus::Ready
         );
     }
 
     #[test]
-    fn extract_encryption_summary_covers_all_revisions() {
-        assert_eq!(extract_encryption_summary("R = 2\n").as_deref(), Some("RC4-40"));
-        assert_eq!(extract_encryption_summary("R = 3\n").as_deref(), Some("RC4-128"));
-        assert_eq!(
-            extract_encryption_summary("R = 4\n").as_deref(),
-            Some("AES-128 / RC4-128")
-        );
-        assert_eq!(extract_encryption_summary("R = 5\n").as_deref(), Some("AES-256"));
-        assert_eq!(extract_encryption_summary("R = 6\n").as_deref(), Some("AES-256"));
-        assert_eq!(
-            extract_encryption_summary("R = 9\n").as_deref(),
-            Some("PDF Encryption (R=9)")
-        );
-        assert_eq!(extract_encryption_summary("File is not encrypted\n"), None);
+    fn encryption_summary_from_r_covers_all_revisions() {
+        assert_eq!(encryption_summary_from_r(2), "RC4-40");
+        assert_eq!(encryption_summary_from_r(3), "RC4-128");
+        assert_eq!(encryption_summary_from_r(4), "AES-128 / RC4-128");
+        assert_eq!(encryption_summary_from_r(5), "AES-256");
+        assert_eq!(encryption_summary_from_r(6), "AES-256");
+        assert_eq!(encryption_summary_from_r(9), "PDF Encryption (R=9)");
     }
 
     #[tokio::test]
-    async fn handles_missing_binary_corrupt_decrypt_and_bad_output_path() {
+    async fn handles_unicode_paths_corrupt_decrypt_missing_file_and_bad_output_path() {
         let dir = tempdir().unwrap();
+        let unicode_src = dir.path().join("café_résumé.pdf");
+        write_fixture_pdf(
+            &unicode_src,
+            EncryptionSpec::R6 {
+                user: "pw",
+                owner: "own",
+            },
+        );
+        assert_eq!(
+            inspect_pdf(&unicode_src).await.status,
+            PdfStatus::PasswordRequired
+        );
+        let unicode_ok = decrypt_pdf(&unicode_src, "pw", &OutputMode::BesideOriginal).await;
+        assert!(unicode_ok.ok, "unicode path unlock failed: {:?}", unicode_ok);
+        assert_eq!(
+            inspect_pdf(Path::new(&unicode_ok.output_path.unwrap()))
+                .await
+                .status,
+            PdfStatus::Ready
+        );
+
         let corrupt = dir.path().join("corrupt.pdf");
         let blocker = dir.path().join("blocker_file");
         fs::write(&corrupt, b"not a pdf").unwrap();
         fs::write(&blocker, b"file").unwrap();
 
-        let missing_bin = Path::new("definitely-missing-qpdf-binary-xyz");
-
-        // inspect_pdf fails to spawn binary (and handles root path with no file_name)
-        let insp = inspect_pdf(missing_bin, &corrupt).await;
-        assert_eq!(insp.status, PdfStatus::Unreadable);
-        assert_eq!(
-            insp.error_message.as_deref(),
-            Some("Could not run the PDF inspection engine.")
-        );
-        let root_insp = inspect_pdf(missing_bin, Path::new("/")).await;
-        assert_eq!(root_insp.file_name, "/");
-
-        // decrypt_pdf fails to spawn binary
-        let dec = decrypt_pdf(missing_bin, &corrupt, "", &OutputMode::BesideOriginal).await;
-        assert!(!dec.ok);
-        assert_eq!(dec.error_kind, Some(UnlockErrorKind::IoError));
-
-        // decrypt_pdf fails when destination folder is a file
         let bad_out = decrypt_pdf(
-            missing_bin,
             &corrupt,
             "",
             &OutputMode::CustomFolder {
@@ -487,70 +773,107 @@ mod tests {
         assert!(!bad_out.ok);
         assert_eq!(bad_out.error_kind, Some(UnlockErrorKind::IoError));
 
-        // decrypt_pdf on corrupt PDF with real qpdf returns Corrupted
-        let qpdf = resolve_qpdf_binary().unwrap();
-        let cor = decrypt_pdf(&qpdf, &corrupt, "", &OutputMode::BesideOriginal).await;
+        let cor = decrypt_pdf(&corrupt, "", &OutputMode::BesideOriginal).await;
         assert!(!cor.ok);
         assert_eq!(cor.error_kind, Some(UnlockErrorKind::Corrupted));
+
+        let missing = dir.path().join("does_not_exist.pdf");
+        let miss_insp = inspect_pdf(&missing).await;
+        assert_eq!(miss_insp.status, PdfStatus::Unreadable);
+        let miss_dec = decrypt_pdf(&missing, "", &OutputMode::BesideOriginal).await;
+        assert!(!miss_dec.ok);
+        assert_eq!(miss_dec.error_kind, Some(UnlockErrorKind::IoError));
+
+        let root_insp = inspect_pdf(Path::new("/")).await;
+        assert_eq!(root_insp.file_name, "/");
+        assert_eq!(root_insp.status, PdfStatus::Unreadable);
     }
 
-    #[cfg(unix)]
-    fn write_fake_qpdf(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let script = dir.join(name);
-        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
-        script
+    #[tokio::test]
+    async fn rejects_nul_byte_password_and_classifies_errors() {
+        let dir = tempdir().unwrap();
+        let locked = dir.path().join("locked.pdf");
+        write_fixture_pdf(
+            &locked,
+            EncryptionSpec::R6 {
+                user: "abc",
+                owner: "own",
+            },
+        );
+
+        let nul_pw = "abc\0secret";
+        let res = decrypt_pdf(&locked, nul_pw, &OutputMode::BesideOriginal).await;
+        assert!(!res.ok);
+        assert_eq!(res.error_kind, Some(UnlockErrorKind::WrongPassword));
+        assert!(res.error_details.is_none());
+
+        assert!(matches!(
+            classify_read_error(
+                qpdf_sys::qpdf_error_code_e_qpdf_e_password,
+                "anything".into()
+            ),
+            QpdfReadError::InvalidPassword
+        ));
+        assert!(matches!(
+            classify_read_error(
+                qpdf_sys::qpdf_error_code_e_qpdf_e_damaged_pdf,
+                "Incorrect password supplied".into()
+            ),
+            QpdfReadError::InvalidPassword
+        ));
+        assert!(matches!(
+            classify_read_error(
+                qpdf_sys::qpdf_error_code_e_qpdf_e_system,
+                "open failed".into()
+            ),
+            QpdfReadError::IoError(_)
+        ));
+        assert_eq!(
+            classify_write_error(
+                qpdf_sys::qpdf_error_code_e_qpdf_e_system,
+                "Access is denied"
+            )
+            .0,
+            UnlockErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            classify_write_error(qpdf_sys::qpdf_error_code_e_qpdf_e_system, "disk full").0,
+            UnlockErrorKind::IoError
+        );
+        assert_eq!(
+            classify_write_error(qpdf_sys::qpdf_error_code_e_qpdf_e_damaged_pdf, "bad xref").0,
+            UnlockErrorKind::Corrupted
+        );
+
+        let handle = QPdfHandle::new().unwrap();
+        assert!(handle.check_error(0).is_ok());
+        assert_eq!(
+            handle.take_error().0,
+            qpdf_sys::qpdf_error_code_e_qpdf_e_internal
+        );
+
+        let missing_temp = dir.path().join("never_created.tmp");
+        let target = dir.path().join("target.pdf");
+        let rename_err = rename_temp_output(&locked, &missing_temp, &target);
+        assert!(!rename_err.ok);
+        assert_eq!(rename_err.error_kind, Some(UnlockErrorKind::IoError));
+
+        let perm_read = map_read_unlock_error(
+            &locked,
+            QpdfReadError::IoError("permission denied".to_string()),
+        );
+        assert_eq!(perm_read.error_kind, Some(UnlockErrorKind::PermissionDenied));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn unix_fake_qpdf_covers_timeout_stderr_and_rename_errors() {
-        let dir = tempdir().unwrap();
-        let dummy = dir.path().join("dummy.pdf");
-        fs::write(&dummy, b"%PDF-1.4").unwrap();
-
-        // 1. Timeout during inspect and decrypt (`exec` prevents orphaned child sleep processes)
-        let slow = write_fake_qpdf(dir.path(), "slow.sh", "exec sleep 2");
-        let insp_to = inspect_pdf_with_timeout(&slow, &dummy, Duration::from_millis(50)).await;
-        assert_eq!(insp_to.status, PdfStatus::Unreadable);
-        assert_eq!(
-            insp_to.error_message.as_deref(),
-            Some("Timed out while inspecting this PDF.")
-        );
-
-        let dec_to = decrypt_pdf_with_timeout(
-            &slow,
-            &dummy,
-            "",
-            &OutputMode::BesideOriginal,
-            Duration::from_millis(50),
-        )
-        .await;
-        assert!(!dec_to.ok);
-        assert_eq!(dec_to.error_kind, Some(UnlockErrorKind::Timeout));
-
-        // 2. Exit 2 with "invalid password" on stderr during inspect
-        let inv = write_fake_qpdf(dir.path(), "inv.sh", "echo 'invalid password' >&2; exit 2");
-        let insp_pw = inspect_pdf(&inv, &dummy).await;
-        assert_eq!(insp_pw.status, PdfStatus::PasswordRequired);
-
-        // 3. Exit 2 with "permission denied" on stderr during decrypt
-        let perm = write_fake_qpdf(dir.path(), "perm.sh", "echo 'permission denied' >&2; exit 2");
-        let dec_perm = decrypt_pdf(&perm, &dummy, "", &OutputMode::BesideOriginal).await;
-        assert!(!dec_perm.ok);
-        assert_eq!(dec_perm.error_kind, Some(UnlockErrorKind::PermissionDenied));
-
-        // 4. Exit 0 without writing temp file triggers fs::rename error
-        let noop = write_fake_qpdf(dir.path(), "noop.sh", "exit 0");
-        let dec_rn = decrypt_pdf(&noop, &dummy, "", &OutputMode::BesideOriginal).await;
-        assert!(!dec_rn.ok);
-        assert_eq!(dec_rn.error_kind, Some(UnlockErrorKind::IoError));
-
-        // 5. Read-only parent directory triggers PermissionDenied when creating output subdir
+    async fn unix_readonly_dir_returns_permission_denied() {
         use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("plain.pdf");
+        write_fixture_pdf(&plain, EncryptionSpec::None);
+
         let ro_dir = dir.path().join("readonly");
         fs::create_dir(&ro_dir).unwrap();
         let mut perms = fs::metadata(&ro_dir).unwrap().permissions();
@@ -558,15 +881,14 @@ mod tests {
         fs::set_permissions(&ro_dir, perms).unwrap();
 
         let dec_ro = decrypt_pdf(
-            &noop,
-            &dummy,
+            &plain,
             "",
             &OutputMode::CustomFolder {
                 folder: ro_dir.join("nested").to_string_lossy().into_owned(),
             },
         )
         .await;
-        // Restore write permission so tempdir cleanup always succeeds
+
         let mut restore = fs::metadata(&ro_dir).unwrap().permissions();
         restore.set_mode(0o755);
         fs::set_permissions(&ro_dir, restore).unwrap();
