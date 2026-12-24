@@ -40,6 +40,22 @@ fn canonical_clean(path: &Path) -> PathBuf {
     canonical
 }
 
+fn record_candidate(
+    path: &Path,
+    seen: &mut HashSet<PathBuf>,
+    pdf_paths: &mut Vec<PathBuf>,
+    skipped_non_pdf_count: &mut usize,
+) {
+    if is_pdf_file(path) {
+        let canonical = canonical_clean(path);
+        if seen.insert(canonical.clone()) {
+            pdf_paths.push(canonical);
+        }
+    } else {
+        *skipped_non_pdf_count += 1;
+    }
+}
+
 pub fn collect_pdf_paths(inputs: &[String]) -> ScanPathsResult {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut pdf_paths: Vec<PathBuf> = Vec::new();
@@ -51,14 +67,7 @@ pub fn collect_pdf_paths(inputs: &[String]) -> ScanPathsResult {
             continue;
         }
         if path.is_file() {
-            if is_pdf_file(&path) {
-                let canonical = canonical_clean(&path);
-                if seen.insert(canonical.clone()) {
-                    pdf_paths.push(canonical);
-                }
-            } else {
-                skipped_non_pdf_count += 1;
-            }
+            record_candidate(&path, &mut seen, &mut pdf_paths, &mut skipped_non_pdf_count);
         } else if path.is_dir() {
             let walker = WalkDir::new(&path)
                 .follow_links(false)
@@ -69,15 +78,12 @@ pub fn collect_pdf_paths(inputs: &[String]) -> ScanPathsResult {
                 if !entry.file_type().is_file() {
                     continue;
                 }
-                let p = entry.path();
-                if is_pdf_file(p) {
-                    let canonical = canonical_clean(p);
-                    if seen.insert(canonical.clone()) {
-                        pdf_paths.push(canonical);
-                    }
-                } else {
-                    skipped_non_pdf_count += 1;
-                }
+                record_candidate(
+                    entry.path(),
+                    &mut seen,
+                    &mut pdf_paths,
+                    &mut skipped_non_pdf_count,
+                );
             }
         }
     }
