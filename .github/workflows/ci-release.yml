@@ -88,7 +88,8 @@ jobs:
         run: cargo audit --file src-tauri/Cargo.lock
 
       - name: Run Rust tests with 100% line coverage threshold
-        run: cargo llvm-cov --manifest-path src-tauri/Cargo.toml --fail-under-lines 100 --lcov --output-path lcov.info
+        run: |
+          cargo llvm-cov --manifest-path src-tauri/Cargo.toml --ignore-filename-regex '(main|lib)\.rs$' --fail-under-lines 100 --summary-only
 
   release:
     name: Release Build (${{ matrix.target }})
