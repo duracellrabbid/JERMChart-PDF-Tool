@@ -192,7 +192,7 @@ jobs:
               throw "dumpbin /dependents failed with exit code $LASTEXITCODE"
             }
             $depsOutput | ForEach-Object { Write-Host $_ }
-            $forbiddenPrefixes = @('qpdf', 'libstdc++', 'libgcc', 'libwinpthread', 'vcruntime')
+            $forbiddenPrefixes = @('qpdf', 'libstdc++', 'libgcc', 'libwinpthread', 'vcruntime', 'msvcp', 'api-ms-win-crt')
             $forbiddenFound = @()
             foreach ($line in $depsOutput) {
               $trimmed = $line.Trim()
@@ -209,14 +209,43 @@ jobs:
             }
             Write-Host "PE import check passed: no forbidden runtime DLL dependencies."
           } else {
-            Write-Host "::notice::dumpbin.exe not found; skipping PE import check."
+            Write-Error "dumpbin.exe not found; cannot verify portable binary DLL imports."
+            exit 1
           }
 
       - name: Upload portable Windows executable to GitHub Release
         if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.ref_name }}" dist-portable/JERMChart-PDF-Tool-portable-x64.exe --clobber
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $tauriConf = Get-Content -Raw "src-tauri/tauri.conf.json" | ConvertFrom-Json
+          if ([string]::IsNullOrWhiteSpace($tauriConf.version)) {
+            throw "Missing version in src-tauri/tauri.conf.json."
+          }
+          $expectedTag = "v$($tauriConf.version)"
+          if ($env:RELEASE_TAG -ne $expectedTag) {
+            throw "Release tag '$($env:RELEASE_TAG)' does not match expected version tag '$expectedTag' from src-tauri/tauri.conf.json."
+          }
+
+          $maxAttempts = 5
+          $uploaded = $false
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            Write-Host "Uploading portable Windows executable (attempt $attempt/$maxAttempts)..."
+            & gh release upload "$env:RELEASE_TAG" dist-portable/JERMChart-PDF-Tool-portable-x64.exe --clobber
+            if ($LASTEXITCODE -eq 0) {
+              $uploaded = $true
+              break
+            }
+            if ($attempt -lt $maxAttempts) {
+              Write-Warning "gh release upload failed with exit code $LASTEXITCODE; retrying in 3 seconds..."
+              Start-Sleep -Seconds 3
+            }
+          }
+          if (-not $uploaded) {
+            throw "gh release upload failed after $maxAttempts attempts (last exit code: $LASTEXITCODE)."
+          }
 
       - name: Upload release artifacts (manual dispatch)
         if: github.event_name == 'workflow_dispatch'

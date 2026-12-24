@@ -95,6 +95,12 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 ---
 
+## Security & Dependencies
+
+- **Vendored C/C++ sources:** `cargo audit` checks only Rust crate advisories — security updates for the vendored C/C++ sources (`qpdf` 12.4.4, `zlib`, `jpeg`) inside `qpdf-sys` require periodically checking and bumping `qpdf-sys`.
+
+---
+
 ## Building for Release
 
 ```bash
