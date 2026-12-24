@@ -51,8 +51,7 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \
-            patchelf \
-            qpdf
+            patchelf
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -80,9 +79,6 @@ jobs:
 
       - name: Build frontend dist (required by tauri build script)
         run: npm run build
-
-      - name: Fetch qpdf sidecar
-        run: npm run fetch:qpdf
 
       - name: Rust dependency security audit
         run: cargo audit --file src-tauri/Cargo.lock
@@ -120,12 +116,7 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \
-            patchelf \
-            qpdf
-
-      - name: Install macOS qpdf
-        if: runner.os == 'macOS'
-        run: brew install qpdf
+            patchelf
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -146,9 +137,6 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Fetch qpdf sidecar for target
-        run: npm run fetch:qpdf -- --target ${{ matrix.target }}
-
       - name: Build Tauri release bundle
         uses: tauri-apps/tauri-action@v0
         if: startsWith(github.ref, 'refs/tags/v')
@@ -166,6 +154,70 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: npm run tauri build -- --target ${{ matrix.target }}
 
+      - name: Package and verify portable Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $src = "src-tauri/target/x86_64-pc-windows-msvc/release/jermchart-pdf-tool.exe"
+          if (-not (Test-Path $src)) {
+            throw "Expected standalone Windows binary not found at $src"
+          }
+          New-Item -ItemType Directory -Force -Path dist-portable | Out-Null
+          $dst = "dist-portable/JERMChart-PDF-Tool-portable-x64.exe"
+          Copy-Item -Path $src -Destination $dst -Force
+          $item = Get-Item $dst
+          if ($item.Length -le 0) {
+            throw "Copied portable binary is empty: $dst"
+          }
+          Write-Host ("Portable binary: {0} ({1:N2} MB)" -f $dst, ($item.Length / 1MB))
+
+          $dumpbinCmd = Get-Command dumpbin -ErrorAction SilentlyContinue
+          $dumpbin = if ($dumpbinCmd) { $dumpbinCmd.Source } else { $null }
+          if (-not $dumpbin) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vswhere) {
+              $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($vsPath) {
+                $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe") -ErrorAction SilentlyContinue |
+                  Sort-Object FullName -Descending |
+                  Select-Object -First 1 -ExpandProperty FullName
+              }
+            }
+          }
+
+          if ($dumpbin) {
+            Write-Host "Inspecting PE imports with $dumpbin"
+            $depsOutput = & $dumpbin /dependents $dst
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin /dependents failed with exit code $LASTEXITCODE"
+            }
+            $depsOutput | ForEach-Object { Write-Host $_ }
+            $forbiddenPrefixes = @('qpdf', 'libstdc++', 'libgcc', 'libwinpthread', 'vcruntime')
+            $forbiddenFound = @()
+            foreach ($line in $depsOutput) {
+              $trimmed = $line.Trim()
+              if ($trimmed.EndsWith('.dll', [System.StringComparison]::OrdinalIgnoreCase)) {
+                foreach ($prefix in $forbiddenPrefixes) {
+                  if ($trimmed.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $forbiddenFound += $trimmed
+                  }
+                }
+              }
+            }
+            if ($forbiddenFound.Count -gt 0) {
+              throw "Forbidden dynamic DLL dependencies detected: $($forbiddenFound -join ', ')"
+            }
+            Write-Host "PE import check passed: no forbidden runtime DLL dependencies."
+          } else {
+            Write-Host "::notice::dumpbin.exe not found; skipping PE import check."
+          }
+
+      - name: Upload portable Windows executable to GitHub Release
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" dist-portable/JERMChart-PDF-Tool-portable-x64.exe --clobber
+
       - name: Upload release artifacts (manual dispatch)
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
@@ -177,4 +229,5 @@ jobs:
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
             src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            dist-portable/JERMChart-PDF-Tool-portable-x64.exe
           if-no-files-found: warn
