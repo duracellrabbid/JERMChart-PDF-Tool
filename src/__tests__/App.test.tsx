@@ -283,4 +283,134 @@ describe("App end-to-end queue flows", () => {
     await user.click(screen.getByRole("button", { name: /open folder/i }));
     expect(tauriApi.revealInFolder).toHaveBeenCalledWith("C:\\RAG");
   });
+
+  it("cancels late-resolving drag-drop listener on unmount and handles edge branches", async () => {
+    const user = userEvent.setup();
+    let resolveDrop!: (fn: () => void) => void;
+    const unlistenSpy = vi.fn();
+    vi.mocked(tauriApi.listenToFileDrop).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveDrop = resolve;
+      }),
+    );
+
+    const { unmount } = render(<App />);
+    unmount();
+    await act(async () => {
+      resolveDrop(unlistenSpy);
+    });
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+
+    // Covers running outside Tauri webview (listenToFileDrop rejection)
+    vi.mocked(tauriApi.listenToFileDrop).mockRejectedValueOnce(new Error("no webview"));
+    const outsideMount = render(<App />);
+    await waitFor(() => expect(tauriApi.listenToFileDrop).toHaveBeenCalledTimes(2));
+    outsideMount.unmount();
+
+    // Second mount: test empty/null pickers, duplicate ingestion, non-Error rejections,
+    // single unlock failure with sibling item, same custom folder, and copy failure.
+    vi.mocked(tauriApi.listenToFileDrop).mockResolvedValue(() => {});
+    vi.mocked(tauriApi.pickPdfFiles)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(["C:\\a.pdf", "C:\\b.pdf"])
+      .mockResolvedValueOnce(["C:\\a.pdf"]);
+    vi.mocked(tauriApi.pickFolder).mockResolvedValueOnce(null);
+    vi.mocked(tauriApi.inspectPaths)
+      .mockResolvedValueOnce({
+        skippedNonPdfCount: 0,
+        files: [
+          { path: "C:\\a.pdf", fileName: "a.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "restricted" },
+          { path: "C:\\b.pdf", fileName: "b.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "ready" },
+          { path: "C:\\c.pdf", fileName: "c.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "ready" },
+        ],
+      })
+      .mockResolvedValueOnce({
+        skippedNonPdfCount: 0,
+        files: [
+          { path: "C:\\a.pdf", fileName: "a.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "restricted" },
+        ],
+      });
+    vi.mocked(tauriApi.unlockPdf)
+      .mockRejectedValueOnce("raw-unlock-err")
+      .mockResolvedValueOnce({
+        sourcePath: "C:\\a.pdf",
+        ok: true,
+        outputPath: "C:\\a_unlocked.pdf",
+      });
+    vi.mocked(tauriApi.pickOutputFolder)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("C:\\Same")
+      .mockResolvedValueOnce("C:\\Same");
+    vi.mocked(tauriApi.copyReadyPdfs).mockResolvedValueOnce([
+      { sourcePath: "C:\\b.pdf", ok: false, errorMessage: "Disk full" },
+    ]);
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /choose pdfs/i }));
+    await user.click(screen.getByRole("button", { name: /choose folder/i }));
+    expect(tauriApi.inspectPaths).not.toHaveBeenCalled();
+
+    // Load 3 files, then re-add duplicate a.pdf
+    await user.click(screen.getByRole("button", { name: /choose pdfs/i }));
+    await waitFor(() => expect(screen.getByText("a.pdf")).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: /add files/i }));
+
+    // Non-Error single unlock rejection leaves sibling b.pdf/c.pdf untouched,
+    // then retry succeeds via handleUnlockSingle -> applyUnlockResults.
+    await user.click(screen.getByRole("button", { name: /^unlock$/i }));
+    await waitFor(() => expect(screen.getByText(/raw-unlock-err/i)).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: /^unlock$/i }));
+    await waitFor(() => expect(screen.getByText(/saved → c:\\a_unlocked\.pdf/i)).toBeInTheDocument());
+
+    // Cancel output picker, then pick C:\Same, then re-pick C:\Same
+    await user.click(screen.getByRole("radio", { name: /custom folder/i }));
+    await user.click(screen.getByRole("radio", { name: /custom folder/i }));
+    await user.click(await screen.findByRole("button", { name: /c:\\same/i }));
+
+    // Copy ready with partial failure (b.pdf fails, c.pdf unmatched)
+    await user.click(screen.getByRole("button", { name: /copy ready \(2\)/i }));
+    await waitFor(() => expect(screen.getByText(/disk full/i)).toBeInTheDocument());
+  });
+
+  it("handles non-Error rejections in batch unlock and copyReadyPdfs", async () => {
+    const user = userEvent.setup();
+    vi.mocked(tauriApi.listenToFileDrop).mockResolvedValue(() => {});
+    vi.mocked(tauriApi.pickPdfFiles)
+      .mockResolvedValueOnce(["C:\\r1.pdf", "C:\\p1.pdf", "C:\\p2.pdf", "C:\\ok.pdf"])
+      .mockResolvedValueOnce(["C:\\raw-fail.pdf"]);
+    vi.mocked(tauriApi.inspectPaths)
+      .mockResolvedValueOnce({
+        skippedNonPdfCount: 0,
+        files: [
+          { path: "C:\\r1.pdf", fileName: "r1.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "restricted" },
+          { path: "C:\\p1.pdf", fileName: "p1.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "password_required" },
+          { path: "C:\\p2.pdf", fileName: "p2.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "password_required" },
+          { path: "C:\\ok.pdf", fileName: "ok.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "ready" },
+        ],
+      })
+      .mockRejectedValueOnce("raw-scan-err");
+    vi.mocked(tauriApi.unlockBatch)
+      .mockRejectedValueOnce("raw-restricted-err")
+      .mockRejectedValueOnce("raw-shared-err");
+    vi.mocked(tauriApi.pickOutputFolder).mockResolvedValueOnce("C:\\Out");
+    vi.mocked(tauriApi.copyReadyPdfs).mockRejectedValueOnce("raw-copy-err");
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /choose pdfs/i }));
+    await waitFor(() => expect(screen.getByText("r1.pdf")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /add files/i }));
+    await waitFor(() => expect(screen.getByText(/raw-scan-err/i)).toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /unlock all restricted/i }));
+    await waitFor(() => expect(screen.getByText(/raw-restricted-err/i)).toBeInTheDocument());
+
+    await user.type(screen.getByPlaceholderText(/try one password on all locked/i), "pw");
+    await user.click(screen.getByRole("button", { name: /try on all locked/i }));
+    await waitFor(() => expect(screen.getAllByText(/raw-shared-err/i)).toHaveLength(2));
+
+    await user.click(screen.getByRole("radio", { name: /custom folder/i }));
+    await user.click(await screen.findByRole("button", { name: /copy ready \(1\)/i }));
+    await waitFor(() => expect(screen.getByText(/raw-copy-err/i)).toBeInTheDocument());
+  });
 });

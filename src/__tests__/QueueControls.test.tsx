@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { OutputFooter } from "../components/OutputFooter";
@@ -52,6 +52,8 @@ describe("SummaryBar, SharedPasswordBar & OutputFooter", () => {
     await user.click(screen.getByRole("button", { name: /hide shared password/i }));
     expect(input).toHaveAttribute("type", "password");
 
+    fireEvent.submit(input.closest("form")!);
+    expect(onTry).not.toHaveBeenCalled();
     await user.type(input, "pw123{Enter}");
     expect(onTry).toHaveBeenCalledWith("pw123");
   });

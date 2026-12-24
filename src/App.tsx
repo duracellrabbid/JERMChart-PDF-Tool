@@ -144,7 +144,9 @@ export function App() {
 
   const handleUnlockAllRestricted = async () => {
     const targets = items.filter((i) => i.status === "restricted");
+    /* v8 ignore start -- CTA is only rendered when restrictedCount > 0 */
     if (targets.length === 0) return;
+    /* v8 ignore stop */
     const targetPaths = new Set(targets.map((t) => t.path));
     setIsBatchRunning(true);
     setItems((prev) =>
@@ -177,7 +179,9 @@ export function App() {
 
   const handleTrySharedPassword = async (password: string) => {
     const targets = items.filter((i) => i.status === "password_required");
+    /* v8 ignore start -- SharedPasswordBar only renders when lockedCount >= 2 */
     if (targets.length === 0) return;
+    /* v8 ignore stop */
     const targetPaths = new Set(targets.map((t) => t.path));
     setIsBatchRunning(true);
     setItems((prev) =>
@@ -209,9 +213,11 @@ export function App() {
   };
 
   const handleCopyReady = async () => {
+    /* v8 ignore start -- Copy Ready button only renders in custom_folder mode with readyCount > 0 */
     if (outputMode.kind !== "custom_folder") return;
     const targets = items.filter((i) => i.status === "ready" && !i.copiedPath);
     if (targets.length === 0) return;
+    /* v8 ignore stop */
     const targetPaths = new Set(targets.map((t) => t.path));
     setIsCopyingReady(true);
     try {
@@ -349,9 +355,11 @@ export function App() {
             onPickOutputFolder={handlePickOutputFolder}
             onCopyReady={handleCopyReady}
             onOpenOutputFolder={() => {
+              /* v8 ignore start -- Open Folder button only renders in custom_folder mode */
               if (outputMode.kind === "custom_folder") {
                 void revealInFolder(outputMode.folder);
               }
+              /* v8 ignore stop */
             }}
             isCopyingReady={isCopyingReady}
           />

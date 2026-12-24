@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { FileRow } from "../components/FileRow";
@@ -27,6 +27,8 @@ describe("FileRow", () => {
     );
 
     const input = screen.getByPlaceholderText(/enter password/i);
+    fireEvent.submit(input.closest("form")!);
+    expect(onUnlock).not.toHaveBeenCalled();
     await user.type(input, "secret123{Enter}");
     expect(onUnlock).toHaveBeenCalledWith(baseItem.path, "secret123");
 
