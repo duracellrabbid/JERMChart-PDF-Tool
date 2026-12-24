@@ -85,4 +85,71 @@ describe("FileRow", () => {
     await user.click(screen.getByRole("button", { name: /details/i }));
     expect(screen.getByText(/trailer dictionary/i)).toBeInTheDocument();
   });
+
+  it("covers password toggle, restricted/processing states, ready copied reveal, byte/KB sizing, and remove", async () => {
+    const user = userEvent.setup();
+    const onUnlock = vi.fn();
+    const onReveal = vi.fn();
+    const onRemove = vi.fn();
+
+    const { rerender } = render(
+      <FileRow
+        item={{ ...baseItem, fileSizeBytes: 512 }}
+        onUnlock={onUnlock}
+        onReveal={onReveal}
+        onRemove={onRemove}
+      />,
+    );
+    expect(screen.getByText("512 B")).toBeInTheDocument();
+    const input = screen.getByPlaceholderText(/enter password/i);
+    await user.click(screen.getByRole("button", { name: /show password/i }));
+    expect(input).toHaveAttribute("type", "text");
+    await user.click(screen.getByRole("button", { name: /hide password/i }));
+    expect(input).toHaveAttribute("type", "password");
+    await user.click(screen.getByRole("button", { name: /remove deed\.pdf/i }));
+    expect(onRemove).toHaveBeenCalledWith(baseItem.path);
+
+    rerender(
+      <FileRow
+        item={{ ...baseItem, fileSizeBytes: 2048, isProcessing: true }}
+        onUnlock={onUnlock}
+        onReveal={onReveal}
+        onRemove={onRemove}
+      />,
+    );
+    expect(screen.getByText("2 KB")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /unlocking/i })).toBeDisabled();
+
+    rerender(
+      <FileRow
+        item={{ ...baseItem, status: "restricted", isProcessing: false }}
+        onUnlock={onUnlock}
+        onReveal={onReveal}
+        onRemove={onRemove}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /^unlock$/i }));
+    expect(onUnlock).toHaveBeenCalledWith(baseItem.path);
+
+    rerender(
+      <FileRow
+        item={{ ...baseItem, status: "ready", copiedPath: "C:\\Out\\deed.pdf" }}
+        onUnlock={onUnlock}
+        onReveal={onReveal}
+        onRemove={onRemove}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /show copied/i }));
+    expect(onReveal).toHaveBeenCalledWith("C:\\Out\\deed.pdf");
+
+    rerender(
+      <FileRow
+        item={{ ...baseItem, status: "ready" }}
+        onUnlock={onUnlock}
+        onReveal={onReveal}
+        onRemove={onRemove}
+      />,
+    );
+    expect(screen.getByLabelText(/ready for rag/i)).toBeInTheDocument();
+  });
 });

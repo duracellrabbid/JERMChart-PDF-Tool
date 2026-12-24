@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as tauriApi from "../api/tauri";
@@ -173,5 +173,114 @@ describe("App end-to-end queue flows", () => {
       expect(screen.queryByRole("button", { name: /show copied/i })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: /copy ready \(1\)/i })).toBeInTheDocument();
     });
+  });
+
+  it("handles folder picking, filtering, drag-drop events, reveal, beside-original, errors, remove, and clear", async () => {
+    const user = userEvent.setup();
+    let dropCallbacks:
+      | { onEnter: () => void; onLeave: () => void; onDrop: (paths: string[]) => void }
+      | undefined;
+    vi.mocked(tauriApi.listenToFileDrop).mockImplementation(async (cbs) => {
+      dropCallbacks = cbs;
+      return () => {};
+    });
+
+    vi.mocked(tauriApi.pickFolder).mockResolvedValueOnce("C:\\Docs");
+    vi.mocked(tauriApi.inspectPaths)
+      .mockResolvedValueOnce({
+        skippedNonPdfCount: 2,
+        files: [
+          { path: "C:\\r.pdf", fileName: "r.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "ready" },
+          { path: "C:\\e.pdf", fileName: "e.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "unreadable", errorMessage: "Bad PDF" },
+          { path: "C:\\x.pdf", fileName: "x.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "restricted" },
+        ],
+      })
+      .mockRejectedValueOnce(new Error("scan boom"));
+    vi.mocked(tauriApi.unlockBatch).mockRejectedValueOnce(new Error("batch boom"));
+    vi.mocked(tauriApi.pickOutputFolder).mockResolvedValueOnce("C:\\OutA");
+    vi.mocked(tauriApi.copyReadyPdfs).mockRejectedValueOnce(new Error("copy boom"));
+    vi.mocked(tauriApi.revealInFolder).mockResolvedValue(undefined);
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /choose folder/i }));
+    await waitFor(() => expect(screen.getByText(/skipped 2 non-pdf files/i)).toBeInTheDocument());
+
+    // Filter tabs
+    await user.click(screen.getByRole("button", { name: /needs action/i }));
+    expect(screen.getByText("x.pdf")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /ready \(1\)/i }));
+    expect(screen.getByText("r.pdf")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /errors \(1\)/i }));
+    expect(screen.getByText("e.pdf")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /all \(3\)/i }));
+
+    // Batch unlock rejection surfaces inline error and clears processing
+    await user.click(screen.getByRole("button", { name: /unlock all restricted/i }));
+    await waitFor(() => expect(screen.getByText(/batch boom/i)).toBeInTheDocument());
+
+    // Custom folder copy rejection surfaces inline error
+    await user.click(screen.getByRole("radio", { name: /custom folder/i }));
+    await user.click(await screen.findByRole("button", { name: /copy ready \(1\)/i }));
+    await waitFor(() => expect(screen.getByText(/copy boom/i)).toBeInTheDocument());
+
+    // Switch back to beside original
+    await user.click(screen.getByRole("radio", { name: /beside original/i }));
+
+    // Trigger drag overlay + drop error notice
+    await act(async () => {
+      dropCallbacks?.onEnter();
+    });
+    expect(screen.getByText(/drop pdfs or folders to add to queue/i)).toBeInTheDocument();
+    await act(async () => {
+      dropCallbacks?.onLeave();
+      dropCallbacks?.onDrop(["C:\\fail.pdf"]);
+    });
+    await waitFor(() => expect(screen.getByText(/scan boom/i)).toBeInTheDocument());
+
+    // Remove one file and clear queue
+    await user.click(screen.getByRole("button", { name: /remove e\.pdf/i }));
+    expect(screen.queryByText("e.pdf")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /clear/i }));
+    expect(screen.getByText(/drop pdf files or folders here/i)).toBeInTheDocument();
+  });
+
+  it("handles open output folder, row reveal, and shared password batch rejection", async () => {
+    const user = userEvent.setup();
+    vi.mocked(tauriApi.pickPdfFiles).mockResolvedValue(["C:\\l1.pdf", "C:\\l2.pdf"]);
+    vi.mocked(tauriApi.inspectPaths).mockResolvedValue({
+      skippedNonPdfCount: 0,
+      files: [
+        { path: "C:\\l1.pdf", fileName: "l1.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "password_required" },
+        { path: "C:\\l2.pdf", fileName: "l2.pdf", parentDir: "C:\\", fileSizeBytes: 100, status: "password_required" },
+      ],
+    });
+    vi.mocked(tauriApi.pickOutputFolder).mockResolvedValueOnce("C:\\RAG");
+    vi.mocked(tauriApi.unlockBatch)
+      .mockRejectedValueOnce(new Error("shared boom"))
+      .mockResolvedValueOnce([
+        { sourcePath: "C:\\l1.pdf", ok: true, outputPath: "C:\\RAG\\l1_unlocked.pdf" },
+        { sourcePath: "C:\\l2.pdf", ok: false, errorKind: "corrupted" },
+      ]);
+    vi.mocked(tauriApi.revealInFolder).mockResolvedValue(undefined);
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /choose pdfs/i }));
+    await waitFor(() => expect(screen.getByText("l1.pdf")).toBeInTheDocument());
+
+    await user.click(screen.getByRole("radio", { name: /custom folder/i }));
+    await user.type(screen.getByPlaceholderText(/try one password on all locked/i), "pw1");
+    await user.click(screen.getByRole("button", { name: /try on all locked/i }));
+    await waitFor(() => expect(screen.getAllByText(/shared boom/i)).toHaveLength(2));
+
+    await user.type(screen.getByPlaceholderText(/try one password on all locked/i), "pw2");
+    await user.click(screen.getByRole("button", { name: /try on all locked/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /show in folder/i })).toBeInTheDocument());
+    expect(screen.getByText(/failed to unlock pdf\./i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /show in folder/i }));
+    expect(tauriApi.revealInFolder).toHaveBeenCalledWith("C:\\RAG\\l1_unlocked.pdf");
+
+    await user.click(screen.getByRole("button", { name: /open folder/i }));
+    expect(tauriApi.revealInFolder).toHaveBeenCalledWith("C:\\RAG");
   });
 });

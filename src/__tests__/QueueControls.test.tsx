@@ -14,30 +14,46 @@ const items: PdfQueueItem[] = [
 ];
 
 describe("SummaryBar, SharedPasswordBar & OutputFooter", () => {
-  it("renders accurate filter counts and triggers Unlock All Restricted", async () => {
+  it("renders accurate filter counts, switches tabs, and triggers Unlock All Restricted", async () => {
     const user = userEvent.setup();
     const onUnlockAll = vi.fn();
+    const onFilterChange = vi.fn();
     render(
       <SummaryBar
         items={items}
         activeFilter="all"
-        onFilterChange={vi.fn()}
+        onFilterChange={onFilterChange}
         onUnlockAllRestricted={onUnlockAll}
         isBatchRunning={false}
       />,
     );
 
     expect(screen.getByRole("button", { name: /all \(4\)/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /needs action \(2\)/i })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /needs action \(2\)/i }));
+    expect(onFilterChange).toHaveBeenCalledWith("needs_action");
     await user.click(screen.getByRole("button", { name: /unlock all restricted \(1\)/i }));
     expect(onUnlockAll).toHaveBeenCalledTimes(1);
   });
 
-  it("hides SharedPasswordBar when fewer than 2 files require passwords", () => {
-    const { container } = render(
-      <SharedPasswordBar lockedCount={1} onTrySharedPassword={vi.fn()} isBatchRunning={false} />,
+  it("hides SharedPasswordBar below 2 locked files and toggles visibility + submits", async () => {
+    const user = userEvent.setup();
+    const onTry = vi.fn().mockResolvedValue(undefined);
+    const { container, rerender } = render(
+      <SharedPasswordBar lockedCount={1} onTrySharedPassword={onTry} isBatchRunning={false} />,
     );
     expect(container).toBeEmptyDOMElement();
+
+    rerender(
+      <SharedPasswordBar lockedCount={2} onTrySharedPassword={onTry} isBatchRunning={false} />,
+    );
+    const input = screen.getByPlaceholderText(/try one password on all locked/i);
+    await user.click(screen.getByRole("button", { name: /show shared password/i }));
+    expect(input).toHaveAttribute("type", "text");
+    await user.click(screen.getByRole("button", { name: /hide shared password/i }));
+    expect(input).toHaveAttribute("type", "password");
+
+    await user.type(input, "pw123{Enter}");
+    expect(onTry).toHaveBeenCalledWith("pw123");
   });
 
   it("shows Copy Ready button in custom folder mode when ready files exist", async () => {
