@@ -19,8 +19,6 @@ pub struct PdfInspection {
     pub file_size_bytes: u64,
     pub status: PdfStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub encryption_summary: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_details: Option<String>,

@@ -4,11 +4,15 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 const QPDF_TIMEOUT: Duration = Duration::from_secs(60);
+const DECRYPT_COMMIT_GRACE: Duration = Duration::from_secs(5);
+const DECRYPT_RUNNING: u8 = 0;
+const DECRYPT_COMMITTING: u8 = 1;
+const DECRYPT_TIMED_OUT: u8 = 2;
 
 struct QPdfHandle(qpdf_sys::qpdf_data);
 
@@ -118,43 +122,6 @@ fn is_encrypted(handle: &QPdfHandle) -> bool {
     unsafe { qpdf_sys::qpdf_is_encrypted(handle.0) != 0 }
 }
 
-fn encryption_summary_from_r(r_val: i32) -> String {
-    match r_val {
-        2 => "RC4-40".to_string(),
-        3 => "RC4-128".to_string(),
-        4 => "AES-128 / RC4-128".to_string(),
-        5 | 6 => "AES-256".to_string(),
-        other => format!("PDF Encryption (R={other})"),
-    }
-}
-
-fn extract_encryption_summary(handle: &QPdfHandle) -> Option<String> {
-    // SAFETY: `handle.0` has completed a successful `qpdf_read`. Per qpdf-c.h, dictionary keys
-    // must use a canonical leading slash.
-    unsafe {
-        let trailer = qpdf_sys::qpdf_get_trailer(handle.0);
-        if qpdf_sys::qpdf_oh_is_initialized(handle.0, trailer) == 0 {
-            return None;
-        }
-        let encrypt = qpdf_sys::qpdf_oh_get_key_if_dict(handle.0, trailer, c"/Encrypt".as_ptr());
-        if qpdf_sys::qpdf_oh_is_initialized(handle.0, encrypt) == 0
-            || qpdf_sys::qpdf_oh_is_dictionary(handle.0, encrypt) == 0
-        {
-            return None;
-        }
-        let r_obj = qpdf_sys::qpdf_oh_get_key(handle.0, encrypt, c"/R".as_ptr());
-        if qpdf_sys::qpdf_oh_is_integer(handle.0, r_obj) == 0 {
-            return None;
-        }
-        let r_val = qpdf_sys::qpdf_oh_get_int_value_as_int(handle.0, r_obj);
-        if qpdf_sys::qpdf_has_error(handle.0) != 0 {
-            let _ = handle.take_error();
-            return None;
-        }
-        Some(encryption_summary_from_r(r_val))
-    }
-}
-
 fn base_inspection(path: &Path, status: PdfStatus) -> PdfInspection {
     let path_str = path.to_string_lossy().into_owned();
     let file_name = path
@@ -173,7 +140,6 @@ fn base_inspection(path: &Path, status: PdfStatus) -> PdfInspection {
         parent_dir,
         file_size_bytes,
         status,
-        encryption_summary: None,
         error_message: None,
         error_details: None,
     }
@@ -189,11 +155,7 @@ fn unreadable_inspection(path: &Path, message: &str, details: Option<String>) ->
 fn inspect_pdf_sync(path: &Path) -> PdfInspection {
     match read_pdf(path, "") {
         Ok(handle) if !is_encrypted(&handle) => base_inspection(path, PdfStatus::Ready),
-        Ok(handle) => {
-            let mut insp = base_inspection(path, PdfStatus::Restricted);
-            insp.encryption_summary = extract_encryption_summary(&handle);
-            insp
-        }
+        Ok(_) => base_inspection(path, PdfStatus::Restricted),
         Err(QpdfReadError::InvalidPassword) => base_inspection(path, PdfStatus::PasswordRequired),
         Err(QpdfReadError::Damaged(details) | QpdfReadError::IoError(details)) => {
             unreadable_inspection(
@@ -206,12 +168,16 @@ fn inspect_pdf_sync(path: &Path) -> PdfInspection {
 }
 
 pub async fn inspect_pdf(path: &Path) -> PdfInspection {
-    inspect_pdf_with_timeout(path, QPDF_TIMEOUT).await
+    let owned = path.to_path_buf();
+    let mut join = tokio::task::spawn_blocking(move || inspect_pdf_sync(&owned));
+    await_inspect_join(path, QPDF_TIMEOUT, &mut join).await
 }
 
-async fn inspect_pdf_with_timeout(path: &Path, timeout: Duration) -> PdfInspection {
-    let owned = path.to_path_buf();
-    let join = tokio::task::spawn_blocking(move || inspect_pdf_sync(&owned));
+async fn await_inspect_join(
+    path: &Path,
+    timeout: Duration,
+    join: &mut tokio::task::JoinHandle<PdfInspection>,
+) -> PdfInspection {
     match tokio::time::timeout(timeout, join).await {
         Ok(Ok(inspection)) => inspection,
         Ok(Err(join_err)) => unreadable_inspection(
@@ -277,7 +243,7 @@ fn classify_write_error(
     } else if code == qpdf_sys::qpdf_error_code_e_qpdf_e_system {
         (
             UnlockErrorKind::IoError,
-            "Cannot write to this folder — choose a custom Output Folder below.",
+            "Could not read or write PDF data — check that the source file and output folder are accessible.",
         )
     } else {
         (
@@ -374,11 +340,20 @@ fn map_read_unlock_error(source: &Path, err: QpdfReadError) -> UnlockResult {
     }
 }
 
+fn timeout_unlock(source: &Path) -> UnlockResult {
+    failed_unlock(
+        source,
+        UnlockErrorKind::Timeout,
+        "Timed out while unlocking this PDF.",
+        None,
+    )
+}
+
 fn decrypt_pdf_sync(
     source: &Path,
     password: &str,
     mode: &OutputMode,
-    cancelled: &AtomicBool,
+    state: &AtomicU8,
 ) -> UnlockResult {
     let final_path = match reserve_output(source, mode) {
         Ok(p) => p,
@@ -388,10 +363,7 @@ fn decrypt_pdf_sync(
     let temp_path = make_temp_path(final_path.path());
     let handle = match read_pdf(source, password) {
         Ok(h) => h,
-        Err(err) => {
-            let _ = fs::remove_file(&temp_path);
-            return map_read_unlock_error(source, err);
-        }
+        Err(err) => return map_read_unlock_error(source, err),
     };
 
     let write_res = write_decrypted(&handle, &temp_path);
@@ -403,54 +375,82 @@ fn decrypt_pdf_sync(
         return failed_unlock(source, kind, msg, Some(details));
     }
 
-    if cancelled.load(Ordering::Acquire) {
+    if state
+        .compare_exchange(
+            DECRYPT_RUNNING,
+            DECRYPT_COMMITTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
         let _ = fs::remove_file(&temp_path);
-        return failed_unlock(
-            source,
-            UnlockErrorKind::Timeout,
-            "Timed out while unlocking this PDF.",
-            None,
-        );
+        return timeout_unlock(source);
     }
 
     rename_temp_output(source, &temp_path, final_path.path())
 }
 
 pub async fn decrypt_pdf(source: &Path, password: &str, mode: &OutputMode) -> UnlockResult {
-    decrypt_pdf_with_timeout(source, password, mode, QPDF_TIMEOUT).await
-}
-
-async fn decrypt_pdf_with_timeout(
-    source: &Path,
-    password: &str,
-    mode: &OutputMode,
-    timeout: Duration,
-) -> UnlockResult {
     let owned_source = source.to_path_buf();
     let owned_password = password.to_string();
     let owned_mode = mode.clone();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let worker_cancelled = Arc::clone(&cancelled);
-    let join = tokio::task::spawn_blocking(move || {
-        decrypt_pdf_sync(&owned_source, &owned_password, &owned_mode, &worker_cancelled)
+    let state = Arc::new(AtomicU8::new(DECRYPT_RUNNING));
+    let worker_state = Arc::clone(&state);
+    let mut join = tokio::task::spawn_blocking(move || {
+        decrypt_pdf_sync(&owned_source, &owned_password, &owned_mode, &worker_state)
     });
-    match tokio::time::timeout(timeout, join).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(join_err)) => failed_unlock(
+    await_decrypt_join(source, QPDF_TIMEOUT, &state, &mut join).await
+}
+
+fn map_decrypt_join(
+    source: &Path,
+    joined: Result<UnlockResult, tokio::task::JoinError>,
+) -> UnlockResult {
+    match joined {
+        Ok(result) => result,
+        Err(join_err) => failed_unlock(
             source,
             UnlockErrorKind::IoError,
             "Could not run the PDF decryption engine.",
             Some(join_err.to_string()),
         ),
-        Err(_) => {
-            cancelled.store(true, Ordering::Release);
-            failed_unlock(
-                source,
-                UnlockErrorKind::Timeout,
-                "Timed out while unlocking this PDF.",
-                None,
-            )
-        }
+    }
+}
+
+async fn resolve_decrypt_timeout(
+    source: &Path,
+    state: &AtomicU8,
+    join: &mut tokio::task::JoinHandle<UnlockResult>,
+) -> UnlockResult {
+    if state
+        .compare_exchange(
+            DECRYPT_RUNNING,
+            DECRYPT_TIMED_OUT,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        return timeout_unlock(source);
+    }
+
+    // Worker already entered DECRYPT_COMMITTING; wait briefly for its rename outcome.
+    match tokio::time::timeout(DECRYPT_COMMIT_GRACE, join).await {
+        Ok(joined) => map_decrypt_join(source, joined),
+        Err(_) => timeout_unlock(source),
+    }
+}
+
+async fn await_decrypt_join(
+    source: &Path,
+    timeout: Duration,
+    state: &AtomicU8,
+    join: &mut tokio::task::JoinHandle<UnlockResult>,
+) -> UnlockResult {
+    match tokio::time::timeout(timeout, &mut *join).await {
+        Ok(joined) => map_decrypt_join(source, joined),
+        Err(_) => resolve_decrypt_timeout(source, state, join).await,
     }
 }
 
@@ -614,6 +614,35 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
 
+    struct TimeoutGate {
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl TimeoutGate {
+        fn channel() -> (
+            Self,
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::SyncSender<()>,
+        ) {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            (
+                Self {
+                    entered: entered_tx,
+                    release: release_rx,
+                },
+                entered_rx,
+                release_tx,
+            )
+        }
+
+        fn pause(self) {
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+        }
+    }
+
     #[tokio::test]
     async fn inspects_all_five_fixture_types_accurately() {
         let dir = tempdir().unwrap();
@@ -622,7 +651,6 @@ mod tests {
         assert_eq!(inspect_pdf(&plain).await.status, PdfStatus::Ready);
         let rest_insp = inspect_pdf(&restricted).await;
         assert_eq!(rest_insp.status, PdfStatus::Restricted);
-        assert_eq!(rest_insp.encryption_summary.as_deref(), Some("AES-256"));
 
         let aes_insp = inspect_pdf(&user_aes256).await;
         assert_eq!(aes_insp.status, PdfStatus::PasswordRequired);
@@ -643,7 +671,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inspects_restricted_encryption_summaries_for_all_supported_revisions() {
+    async fn inspects_restricted_pdfs_for_all_supported_revisions() {
         let dir = tempdir().unwrap();
         let cases = [
             (
@@ -652,7 +680,6 @@ mod tests {
                     user: "",
                     owner: "o",
                 },
-                "RC4-40",
             ),
             (
                 "r3.pdf",
@@ -660,7 +687,6 @@ mod tests {
                     user: "",
                     owner: "o",
                 },
-                "RC4-128",
             ),
             (
                 "r4.pdf",
@@ -668,7 +694,6 @@ mod tests {
                     user: "",
                     owner: "o",
                 },
-                "AES-128 / RC4-128",
             ),
             (
                 "r5.pdf",
@@ -676,7 +701,6 @@ mod tests {
                     user: "",
                     owner: "o",
                 },
-                "AES-256",
             ),
             (
                 "r6.pdf",
@@ -684,20 +708,14 @@ mod tests {
                     user: "",
                     owner: "o",
                 },
-                "AES-256",
             ),
         ];
 
-        for (name, spec, expected) in cases {
+        for (name, spec) in cases {
             let p = dir.path().join(name);
             write_fixture_pdf(&p, spec);
             let insp = inspect_pdf(&p).await;
             assert_eq!(insp.status, PdfStatus::Restricted, "failed for {name}");
-            assert_eq!(
-                insp.encryption_summary.as_deref(),
-                Some(expected),
-                "wrong summary for {name}"
-            );
         }
     }
 
@@ -747,16 +765,6 @@ mod tests {
             inspect_pdf(Path::new(&r3.output_path.unwrap())).await.status,
             PdfStatus::Ready
         );
-    }
-
-    #[test]
-    fn encryption_summary_from_r_covers_all_revisions() {
-        assert_eq!(encryption_summary_from_r(2), "RC4-40");
-        assert_eq!(encryption_summary_from_r(3), "RC4-128");
-        assert_eq!(encryption_summary_from_r(4), "AES-128 / RC4-128");
-        assert_eq!(encryption_summary_from_r(5), "AES-256");
-        assert_eq!(encryption_summary_from_r(6), "AES-256");
-        assert_eq!(encryption_summary_from_r(9), "PDF Encryption (R=9)");
     }
 
     #[tokio::test]
@@ -863,8 +871,11 @@ mod tests {
             UnlockErrorKind::PermissionDenied
         );
         assert_eq!(
-            classify_write_error(qpdf_sys::qpdf_error_code_e_qpdf_e_system, "disk full").0,
-            UnlockErrorKind::IoError
+            classify_write_error(qpdf_sys::qpdf_error_code_e_qpdf_e_system, "disk full"),
+            (
+                UnlockErrorKind::IoError,
+                "Could not read or write PDF data — check that the source file and output folder are accessible.",
+            )
         );
         assert_eq!(
             classify_write_error(qpdf_sys::qpdf_error_code_e_qpdf_e_damaged_pdf, "bad xref").0,
@@ -929,13 +940,24 @@ mod tests {
         let plain = dir.path().join("plain.pdf");
         write_fixture_pdf(&plain, EncryptionSpec::None);
 
-        let insp = inspect_pdf_with_timeout(&plain, Duration::ZERO).await;
+        let (gate, entered_rx, release_tx) = TimeoutGate::channel();
+        let owned = plain.clone();
+        let mut join = tokio::task::spawn_blocking(move || {
+            gate.pause();
+            inspect_pdf_sync(&owned)
+        });
+        entered_rx.await.unwrap();
+
+        let insp = await_inspect_join(&plain, Duration::ZERO, &mut join).await;
         assert_eq!(insp.status, PdfStatus::Unreadable);
         assert!(insp
             .error_message
             .as_deref()
             .unwrap_or_default()
             .contains("Timed out"));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(join.await.unwrap().status, PdfStatus::Ready);
     }
 
     #[tokio::test]
@@ -944,18 +966,26 @@ mod tests {
         let plain = dir.path().join("plain.pdf");
         write_fixture_pdf(&plain, EncryptionSpec::None);
 
-        let res = decrypt_pdf_with_timeout(
-            &plain,
-            "",
-            &OutputMode::BesideOriginal,
-            Duration::ZERO,
-        )
-        .await;
+        let (gate, entered_rx, release_tx) = TimeoutGate::channel();
+        let state = Arc::new(AtomicU8::new(DECRYPT_RUNNING));
+        let worker_state = Arc::clone(&state);
+        let owned = plain.clone();
+        let mut join = tokio::task::spawn_blocking(move || {
+            gate.pause();
+            decrypt_pdf_sync(&owned, "", &OutputMode::BesideOriginal, &worker_state)
+        });
+        entered_rx.await.unwrap();
+
+        let res = await_decrypt_join(&plain, Duration::ZERO, &state, &mut join).await;
         assert!(!res.ok);
         assert_eq!(res.error_kind, Some(UnlockErrorKind::Timeout));
         assert!(res.output_path.is_none());
+        assert_eq!(state.load(Ordering::Acquire), DECRYPT_TIMED_OUT);
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        release_tx.send(()).unwrap();
+        let worker_res = join.await.unwrap();
+        assert!(!worker_res.ok);
+        assert_eq!(worker_res.error_kind, Some(UnlockErrorKind::Timeout));
         assert!(!dir.path().join("plain_unlocked.pdf").exists());
         let leftover_tmp = fs::read_dir(dir.path())
             .unwrap()
@@ -964,14 +994,45 @@ mod tests {
         assert!(!leftover_tmp, "temp file should be cleaned up after timeout");
     }
 
+    #[tokio::test]
+    async fn resolve_decrypt_timeout_returns_worker_result_when_committing() {
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("plain.pdf");
+        let expected_out = dir.path().join("plain_unlocked.pdf");
+        let expected_out_str = expected_out.to_string_lossy().into_owned();
+        let worker_out = expected_out_str.clone();
+        let worker_src = plain.to_string_lossy().into_owned();
+
+        let state = AtomicU8::new(DECRYPT_COMMITTING);
+        let (gate, entered_rx, release_tx) = TimeoutGate::channel();
+        let mut join = tokio::task::spawn_blocking(move || {
+            gate.pause();
+            UnlockResult {
+                source_path: worker_src,
+                ok: true,
+                output_path: Some(worker_out),
+                error_kind: None,
+                error_message: None,
+                error_details: None,
+            }
+        });
+        entered_rx.await.unwrap();
+        release_tx.send(()).unwrap();
+
+        let res = resolve_decrypt_timeout(&plain, &state, &mut join).await;
+        assert!(res.ok);
+        assert_eq!(res.output_path.as_deref(), Some(expected_out_str.as_str()));
+        assert_eq!(state.load(Ordering::Acquire), DECRYPT_COMMITTING);
+    }
+
     #[test]
-    fn decrypt_pdf_sync_respects_cancelled_flag_and_removes_temp() {
+    fn decrypt_pdf_sync_respects_timed_out_state_and_removes_temp() {
         let dir = tempdir().unwrap();
         let plain = dir.path().join("plain.pdf");
         write_fixture_pdf(&plain, EncryptionSpec::None);
 
-        let cancelled = AtomicBool::new(true);
-        let res = decrypt_pdf_sync(&plain, "", &OutputMode::BesideOriginal, &cancelled);
+        let state = AtomicU8::new(DECRYPT_TIMED_OUT);
+        let res = decrypt_pdf_sync(&plain, "", &OutputMode::BesideOriginal, &state);
         assert!(!res.ok);
         assert_eq!(res.error_kind, Some(UnlockErrorKind::Timeout));
         assert!(res.output_path.is_none());
@@ -980,11 +1041,11 @@ mod tests {
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
-        assert!(!leftover_tmp, "temp file should be removed when cancelled");
+        assert!(!leftover_tmp, "temp file should be removed when timed out");
     }
 
     #[test]
-    fn write_decrypted_and_extract_encryption_summary_handle_edge_cases() {
+    fn write_decrypted_handles_edge_cases() {
         let dir = tempdir().unwrap();
         let plain = dir.path().join("plain.pdf");
         write_fixture_pdf(&plain, EncryptionSpec::None);
@@ -992,7 +1053,6 @@ mod tests {
         let Ok(handle) = read_pdf(&plain, "") else {
             panic!("read_pdf must succeed on plain fixture");
         };
-        assert_eq!(extract_encryption_summary(&handle), None);
 
         let nul_err = write_decrypted(&handle, Path::new("bad\0out.pdf"));
         assert!(matches!(nul_err, Err((UnlockErrorKind::IoError, _, _))));

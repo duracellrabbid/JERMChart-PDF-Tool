@@ -11,7 +11,6 @@ export interface PdfInspection {
   parentDir: string;
   fileSizeBytes: number;
   status: PdfStatus;
-  encryptionSummary?: string;
   errorMessage?: string;
   errorDetails?: string;
 }
