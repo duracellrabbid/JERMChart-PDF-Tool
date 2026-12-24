@@ -156,4 +156,4 @@ Platform installers and bundles are generated under `src-tauri/target/release/bu
 
 ### Windows `qpdf.exe` fails to launch in a packaged build
 - **Cause:** Missing runtime DLLs (`qpdf29.dll`, `libgcc_s_seh-1.dll`, `libstdc++-6.dll`, `libwinpthread-1.dll`) next to `qpdf.exe`.
-- **Fix:** Ensure `bundle.resources` in `src-tauri/tauri.conf.json` maps `"binaries/*.dll": "./"` and re-run `npm run fetch:qpdf`.
+- **Fix:** Ensure `bundle.resources` in `src-tauri/tauri.windows.conf.json` maps `"binaries/*.dll": "./"` and re-run `npm run fetch:qpdf`.
