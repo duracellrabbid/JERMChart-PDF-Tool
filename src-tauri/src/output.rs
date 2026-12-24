@@ -231,4 +231,65 @@ mod tests {
         assert_eq!(tmp.parent(), final_path.parent());
         assert!(tmp.file_name().unwrap().to_string_lossy().ends_with(".tmp"));
     }
+
+    #[test]
+    fn reserved_output_path_supports_deref_and_as_ref() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("ledger.pdf");
+        fs::write(&src, b"orig").unwrap();
+
+        let reserved = resolve_unlocked_path(&src, &OutputMode::BesideOriginal).unwrap();
+        let deref_path: &Path = &reserved;
+        let as_ref_path: &Path = reserved.as_ref();
+        assert_eq!(deref_path, reserved.path());
+        assert_eq!(as_ref_path, reserved.path());
+    }
+
+    #[test]
+    fn handles_invalid_source_paths_and_copy_errors() {
+        let dir = tempdir().unwrap();
+        let blocker_file = dir.path().join("not_a_dir");
+        fs::write(&blocker_file, b"file").unwrap();
+
+        // Missing filename stem
+        assert!(resolve_unlocked_path(Path::new(""), &OutputMode::BesideOriginal).is_err());
+
+        // Missing parent directory for BesideOriginal
+        assert!(
+            resolve_unlocked_path(Path::new("orphan.pdf"), &OutputMode::BesideOriginal).is_err()
+        );
+
+        // Destination folder is an existing regular file
+        let valid_src = dir.path().join("valid.pdf");
+        fs::write(&valid_src, b"%PDF-1.4").unwrap();
+        let err_res = copy_pdf_file(&valid_src, &blocker_file);
+        assert!(!err_res.ok);
+        assert_eq!(err_res.error_kind, Some(UnlockErrorKind::IoError));
+
+        // Source file does not exist during copy
+        let missing_src = dir.path().join("missing.pdf");
+        let out_dir = tempdir().unwrap();
+        let missing_res = copy_pdf_file(&missing_src, out_dir.path());
+        assert!(!missing_res.ok);
+        assert_eq!(missing_res.error_kind, Some(UnlockErrorKind::IoError));
+    }
+
+    #[test]
+    fn io_error_result_maps_permission_denied_and_generic_errors() {
+        let perm = io_error_result(
+            "a.pdf".into(),
+            "Failed to copy PDF",
+            io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        );
+        assert!(!perm.ok);
+        assert_eq!(perm.error_kind, Some(UnlockErrorKind::PermissionDenied));
+
+        let other = io_error_result(
+            "b.pdf".into(),
+            "Failed to copy PDF",
+            io::Error::new(io::ErrorKind::Other, "disk full"),
+        );
+        assert!(!other.ok);
+        assert_eq!(other.error_kind, Some(UnlockErrorKind::IoError));
+    }
 }

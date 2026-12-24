@@ -54,7 +54,12 @@ struct QpdfOutput {
     stderr: String,
 }
 
-async fn run_qpdf(qpdf_bin: &Path, args: &[&str], stdin_password: &str) -> Result<QpdfOutput, UnlockErrorKind> {
+async fn run_qpdf_with_timeout(
+    qpdf_bin: &Path,
+    args: &[&str],
+    stdin_password: &str,
+    timeout: Duration,
+) -> Result<QpdfOutput, UnlockErrorKind> {
     let mut cmd = Command::new(qpdf_bin);
     cmd.args(args)
         .stdin(Stdio::piped())
@@ -74,7 +79,7 @@ async fn run_qpdf(qpdf_bin: &Path, args: &[&str], stdin_password: &str) -> Resul
         let _ = stdin.shutdown().await;
     }
 
-    let output = tokio::time::timeout(QPDF_TIMEOUT, child.wait_with_output())
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| UnlockErrorKind::Timeout)?
         .map_err(|_| UnlockErrorKind::IoError)?;
@@ -100,6 +105,10 @@ fn extract_encryption_summary(stdout: &str) -> Option<String> {
 }
 
 pub async fn inspect_pdf(qpdf_bin: &Path, path: &Path) -> PdfInspection {
+    inspect_pdf_with_timeout(qpdf_bin, path, QPDF_TIMEOUT).await
+}
+
+async fn inspect_pdf_with_timeout(qpdf_bin: &Path, path: &Path, timeout: Duration) -> PdfInspection {
     let path_str = path.to_string_lossy().into_owned();
     let file_name = path
         .file_name()
@@ -112,7 +121,7 @@ pub async fn inspect_pdf(qpdf_bin: &Path, path: &Path) -> PdfInspection {
     let file_size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
     let args = ["--show-encryption", "--password-file=-", "--", &path_str];
-    match run_qpdf(qpdf_bin, &args, "").await {
+    match run_qpdf_with_timeout(qpdf_bin, &args, "", timeout).await {
         Ok(out) => {
             if out.stdout.contains("File is not encrypted") && (out.code == 0 || out.code == 3) {
                 PdfInspection {
@@ -191,6 +200,16 @@ pub async fn decrypt_pdf(
     password: &str,
     mode: &OutputMode,
 ) -> UnlockResult {
+    decrypt_pdf_with_timeout(qpdf_bin, source, password, mode, QPDF_TIMEOUT).await
+}
+
+async fn decrypt_pdf_with_timeout(
+    qpdf_bin: &Path,
+    source: &Path,
+    password: &str,
+    mode: &OutputMode,
+    timeout: Duration,
+) -> UnlockResult {
     let source_str = source.to_string_lossy().into_owned();
     let final_path = match resolve_unlocked_path(source, mode) {
         Ok(p) => p,
@@ -226,7 +245,7 @@ pub async fn decrypt_pdf(
         &temp_str,
     ];
 
-    match run_qpdf(qpdf_bin, &args, password).await {
+    match run_qpdf_with_timeout(qpdf_bin, &args, password, timeout).await {
         Ok(out) if out.code == 0 || out.code == 3 => match fs::rename(&temp_path, final_path.path()) {
             Ok(_) => UnlockResult {
                 source_path: source_str,
@@ -411,5 +430,121 @@ mod tests {
             inspect_pdf(&qpdf, Path::new(&r3.output_path.unwrap())).await.status,
             PdfStatus::Ready
         );
+    }
+
+    #[test]
+    fn extract_encryption_summary_covers_all_revisions() {
+        assert_eq!(extract_encryption_summary("R = 2\n").as_deref(), Some("RC4-40"));
+        assert_eq!(extract_encryption_summary("R = 3\n").as_deref(), Some("RC4-128"));
+        assert_eq!(
+            extract_encryption_summary("R = 4\n").as_deref(),
+            Some("AES-128 / RC4-128")
+        );
+        assert_eq!(extract_encryption_summary("R = 5\n").as_deref(), Some("AES-256"));
+        assert_eq!(extract_encryption_summary("R = 6\n").as_deref(), Some("AES-256"));
+        assert_eq!(
+            extract_encryption_summary("R = 9\n").as_deref(),
+            Some("PDF Encryption (R=9)")
+        );
+        assert_eq!(extract_encryption_summary("File is not encrypted\n"), None);
+    }
+
+    #[tokio::test]
+    async fn handles_missing_binary_corrupt_decrypt_and_bad_output_path() {
+        let dir = tempdir().unwrap();
+        let corrupt = dir.path().join("corrupt.pdf");
+        let blocker = dir.path().join("blocker_file");
+        fs::write(&corrupt, b"not a pdf").unwrap();
+        fs::write(&blocker, b"file").unwrap();
+
+        let missing_bin = Path::new("definitely-missing-qpdf-binary-xyz");
+
+        // inspect_pdf fails to spawn binary
+        let insp = inspect_pdf(missing_bin, &corrupt).await;
+        assert_eq!(insp.status, PdfStatus::Unreadable);
+        assert_eq!(
+            insp.error_message.as_deref(),
+            Some("Could not run the PDF inspection engine.")
+        );
+
+        // decrypt_pdf fails to spawn binary
+        let dec = decrypt_pdf(missing_bin, &corrupt, "", &OutputMode::BesideOriginal).await;
+        assert!(!dec.ok);
+        assert_eq!(dec.error_kind, Some(UnlockErrorKind::IoError));
+
+        // decrypt_pdf fails when destination folder is a file
+        let bad_out = decrypt_pdf(
+            missing_bin,
+            &corrupt,
+            "",
+            &OutputMode::CustomFolder {
+                folder: blocker.to_string_lossy().into_owned(),
+            },
+        )
+        .await;
+        assert!(!bad_out.ok);
+        assert_eq!(bad_out.error_kind, Some(UnlockErrorKind::IoError));
+
+        // decrypt_pdf on corrupt PDF with real qpdf returns Corrupted
+        let qpdf = resolve_qpdf_binary().unwrap();
+        let cor = decrypt_pdf(&qpdf, &corrupt, "", &OutputMode::BesideOriginal).await;
+        assert!(!cor.ok);
+        assert_eq!(cor.error_kind, Some(UnlockErrorKind::Corrupted));
+    }
+
+    #[cfg(unix)]
+    fn write_fake_qpdf(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(name);
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_fake_qpdf_covers_timeout_stderr_and_rename_errors() {
+        let dir = tempdir().unwrap();
+        let dummy = dir.path().join("dummy.pdf");
+        fs::write(&dummy, b"%PDF-1.4").unwrap();
+
+        // 1. Timeout during inspect and decrypt
+        let slow = write_fake_qpdf(dir.path(), "slow.sh", "sleep 2");
+        let insp_to = inspect_pdf_with_timeout(&slow, &dummy, Duration::from_millis(50)).await;
+        assert_eq!(insp_to.status, PdfStatus::Unreadable);
+        assert_eq!(
+            insp_to.error_message.as_deref(),
+            Some("Timed out while inspecting this PDF.")
+        );
+
+        let dec_to = decrypt_pdf_with_timeout(
+            &slow,
+            &dummy,
+            "",
+            &OutputMode::BesideOriginal,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(!dec_to.ok);
+        assert_eq!(dec_to.error_kind, Some(UnlockErrorKind::Timeout));
+
+        // 2. Exit 2 with "invalid password" on stderr during inspect
+        let inv = write_fake_qpdf(dir.path(), "inv.sh", "echo 'invalid password' >&2; exit 2");
+        let insp_pw = inspect_pdf(&inv, &dummy).await;
+        assert_eq!(insp_pw.status, PdfStatus::PasswordRequired);
+
+        // 3. Exit 2 with "permission denied" on stderr during decrypt
+        let perm = write_fake_qpdf(dir.path(), "perm.sh", "echo 'permission denied' >&2; exit 2");
+        let dec_perm = decrypt_pdf(&perm, &dummy, "", &OutputMode::BesideOriginal).await;
+        assert!(!dec_perm.ok);
+        assert_eq!(dec_perm.error_kind, Some(UnlockErrorKind::PermissionDenied));
+
+        // 4. Exit 0 without writing temp file triggers fs::rename error
+        let noop = write_fake_qpdf(dir.path(), "noop.sh", "exit 0");
+        let dec_rn = decrypt_pdf(&noop, &dummy, "", &OutputMode::BesideOriginal).await;
+        assert!(!dec_rn.ok);
+        assert_eq!(dec_rn.error_kind, Some(UnlockErrorKind::IoError));
     }
 }

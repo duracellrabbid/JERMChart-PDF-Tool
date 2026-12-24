@@ -132,4 +132,32 @@ mod tests {
         assert!(res.pdf_paths.is_empty());
         assert_eq!(res.skipped_non_pdf_count, 1);
     }
+
+    #[test]
+    fn ignores_missing_paths_duplicates_and_excluded_directories() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::create_dir_all(root.join("__MACOSX")).unwrap();
+
+        let real_pdf = root.join("doc.pdf");
+        let no_ext = root.join("README");
+        fs::write(&real_pdf, b"%PDF-1.4").unwrap();
+        fs::write(&no_ext, b"no extension").unwrap();
+        fs::write(root.join("node_modules").join("dep.pdf"), b"%PDF-1.4").unwrap();
+        fs::write(root.join("__MACOSX").join("._doc.pdf"), b"%PDF-1.4").unwrap();
+
+        let missing = root.join("does_not_exist.pdf");
+        let inputs = vec![
+            missing.to_string_lossy().into_owned(),
+            real_pdf.to_string_lossy().into_owned(),
+            real_pdf.to_string_lossy().into_owned(),
+            no_ext.to_string_lossy().into_owned(),
+            root.to_string_lossy().into_owned(),
+        ];
+
+        let res = collect_pdf_paths(&inputs);
+        assert_eq!(res.pdf_paths.len(), 1);
+        assert_eq!(res.skipped_non_pdf_count, 2);
+    }
 }

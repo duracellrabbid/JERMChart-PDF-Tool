@@ -190,4 +190,61 @@ mod tests {
         assert_eq!(verify.files.len(), 3);
         assert!(verify.files.iter().all(|f| f.status == PdfStatus::Ready));
     }
+
+    #[tokio::test]
+    async fn unlock_pdf_command_unlocks_restricted_and_password_files() {
+        let qpdf = resolve_qpdf_binary().unwrap();
+        let src_dir = tempdir().unwrap();
+        let out_dir = tempdir().unwrap();
+
+        let plain = src_dir.path().join("plain.pdf");
+        let restricted = src_dir.path().join("restricted.pdf");
+        let locked = src_dir.path().join("locked.pdf");
+
+        assert!(Command::new(&qpdf)
+            .args(["--empty", "--", plain.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(&qpdf)
+            .args([
+                "--encrypt", "", "owner", "256", "--",
+                plain.to_str().unwrap(),
+                restricted.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(&qpdf)
+            .args([
+                "--encrypt", "pw123", "owner", "256", "--",
+                plain.to_str().unwrap(),
+                locked.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let r1 = unlock_pdf(
+            restricted.to_string_lossy().into_owned(),
+            None,
+            OutputMode::CustomFolder {
+                folder: out_dir.path().to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r1.ok);
+
+        let r2 = unlock_pdf(
+            locked.to_string_lossy().into_owned(),
+            Some("pw123".into()),
+            OutputMode::CustomFolder {
+                folder: out_dir.path().to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r2.ok);
+    }
 }
