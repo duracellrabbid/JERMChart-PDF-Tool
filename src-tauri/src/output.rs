@@ -2,7 +2,6 @@ use crate::models::{OutputMode, UnlockErrorKind, UnlockResult};
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -25,20 +24,6 @@ impl ReservedOutputPath {
     }
 }
 
-impl Deref for ReservedOutputPath {
-    type Target = Path;
-
-    fn deref(&self) -> &Self::Target {
-        &self.path
-    }
-}
-
-impl AsRef<Path> for ReservedOutputPath {
-    fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
 impl Drop for ReservedOutputPath {
     fn drop(&mut self) {
         let mut reserved = reserved_paths()
@@ -48,10 +33,10 @@ impl Drop for ReservedOutputPath {
     }
 }
 
-fn source_stem(source: &Path) -> io::Result<&str> {
+fn source_stem(source: &Path) -> io::Result<String> {
     source
         .file_stem()
-        .and_then(|s| s.to_str())
+        .map(|s| s.to_string_lossy().into_owned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid source filename"))
 }
 
@@ -112,7 +97,7 @@ pub fn resolve_unlocked_path(source: &Path, mode: &OutputMode) -> io::Result<Res
 pub fn resolve_copy_path(source: &Path, target_folder: &Path) -> io::Result<ReservedOutputPath> {
     let stem = source_stem(source)?;
     fs::create_dir_all(target_folder)?;
-    Ok(unique_pdf_path(target_folder, stem))
+    Ok(unique_pdf_path(target_folder, &stem))
 }
 
 pub fn make_temp_path(final_path: &Path) -> PathBuf {
@@ -236,17 +221,24 @@ mod tests {
         assert!(root_tmp.to_string_lossy().ends_with(".tmp"));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn reserved_output_path_supports_deref_and_as_ref() {
-        let dir = tempdir().unwrap();
-        let src = dir.path().join("ledger.pdf");
-        fs::write(&src, b"orig").unwrap();
+    fn resolves_non_utf8_filename_stem_with_lossy_conversion() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
 
-        let reserved = resolve_unlocked_path(&src, &OutputMode::BesideOriginal).unwrap();
-        let deref_path: &Path = &reserved;
-        let as_ref_path: &Path = reserved.as_ref();
-        assert_eq!(deref_path, reserved.path());
-        assert_eq!(as_ref_path, reserved.path());
+        let dir = tempdir().unwrap();
+        let non_utf8 = OsStr::from_bytes(b"doc_\xff\xfe.pdf");
+        let src = dir.path().join(non_utf8);
+
+        let unlocked = resolve_unlocked_path(&src, &OutputMode::BesideOriginal).unwrap();
+        assert_eq!(
+            unlocked.path(),
+            dir.path().join("doc_\u{FFFD}\u{FFFD}_unlocked.pdf")
+        );
+
+        let copied = resolve_copy_path(&src, dir.path()).unwrap();
+        assert_eq!(copied.path(), dir.path().join("doc_\u{FFFD}\u{FFFD}.pdf"));
     }
 
     #[test]
