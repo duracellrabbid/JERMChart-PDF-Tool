@@ -6,16 +6,6 @@
   "permissions": [
     "core:default",
     "dialog:allow-open",
-    "opener:default",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "binaries/qpdf",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    }
+    "opener:default"
   ]
 }

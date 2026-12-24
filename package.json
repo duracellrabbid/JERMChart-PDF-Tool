@@ -10,14 +10,12 @@
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "audit:security": "npm audit --audit-level=moderate",
-    "tauri": "tauri",
-    "fetch:qpdf": "node scripts/fetch-qpdf.mjs"
+    "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.1",
     "@tauri-apps/plugin-opener": "^2.2.6",
-    "@tauri-apps/plugin-shell": "^2.2.1",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
