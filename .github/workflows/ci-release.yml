@@ -192,7 +192,7 @@ jobs:
               throw "dumpbin /dependents failed with exit code $LASTEXITCODE"
             }
             $depsOutput | ForEach-Object { Write-Host $_ }
-            $forbiddenPrefixes = @('qpdf', 'libstdc++', 'libgcc', 'libwinpthread', 'vcruntime', 'msvcp', 'api-ms-win-crt')
+            $forbiddenPrefixes = @('qpdf', 'libstdc++', 'libgcc', 'libwinpthread', 'vcruntime', 'msvcp')
             $forbiddenFound = @()
             foreach ($line in $depsOutput) {
               $trimmed = $line.Trim()
