@@ -4,7 +4,7 @@ import path from "node:path";
 
 const rawInput = process.argv[2]?.trim();
 if (!rawInput) {
-  console.error("Usage: npm run release:bump -- <semver> (e.g., 0.1.1 or 0.1.1-alpha.1)");
+  console.error("Usage: npm run release:bump -- <semver> (e.g., 0.1.1 or 0.1.1-1)");
   process.exit(1);
 }
 
@@ -39,12 +39,9 @@ function isAlphaNumDash(s) {
 }
 
 function isValidPrerelease(pre) {
-  const parts = pre.split(".");
-  for (const part of parts) {
-    if (!isAlphaNumDash(part)) return false;
-    if (isDigits(part) && !isNumericIdentifier(part)) return false;
-  }
-  return true;
+  // Tauri's Windows MSI bundler requires a single numeric-only pre-release <= 65535.
+  if (!isNumericIdentifier(pre)) return false;
+  return Number(pre) <= 65535;
 }
 
 function isValidBuild(build) {
@@ -149,7 +146,7 @@ function tagExists(tag) {
 
 if (!isValidSemver(version)) {
   console.error(
-    `Invalid SemVer version: "${rawInput}". Use MAJOR.MINOR.PATCH with optional -prerelease (e.g., 0.1.1 or 0.1.1-alpha.1).`,
+    `Invalid MSI-compatible SemVer version: "${rawInput}". Use MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-<0..65535> (e.g., 0.1.1 or 0.1.1-1).`,
   );
   process.exit(1);
 }
