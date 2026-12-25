@@ -1,6 +1,6 @@
 [package]
 name = "jermchart-pdf-tool"
-version = "0.1.1-alpha.1"
+version = "0.1.1-1"
 description = "Inspect PDF encryption and save unencrypted copies for RAG ingestion"
 authors = ["JERMApp"]
 edition = "2021"
